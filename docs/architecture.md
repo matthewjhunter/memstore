@@ -174,6 +174,7 @@ Per-prompt recall fires on every user message in Claude Code. To avoid re-embedd
 |----------|---------|
 | `GET /v1/health` | Unauthenticated liveness probe |
 | `POST /v1/facts` / `GET /v1/facts/{id}` | Insert / fetch |
+| `GET /v1/facts` | List facts as a bare JSON array. Filters: `subject`, `category`, `kind`, `subsystem`, `active=false`, `metadata_filters`, `ids`, `created_after`, `created_before`, and `exclude_kind` (repeatable). Order: `sort` (`id`, `created_at`, `subject`, `category`, `kind`, `use_count`, `last_used_at`) and `dir` (`asc`, `desc`), with the id as tie-break; an unknown value is a 400. Paging: `size` and `offset` return one page (default 50, at most 200) and set `X-Memstore-Has-More`; without `size` the list is unpaged and `limit` caps it. `X-Memstore-Sort` echoes the order applied on every response |
 | `POST /v1/search` | Full hybrid search with optional rerank |
 | `POST /v1/recall` | Per-prompt context injection (called by `memstore-prompt.mjs`) |
 | `POST /v1/context/touch` | File access tracking |

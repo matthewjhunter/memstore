@@ -7,6 +7,20 @@ breaking changes can land in minor releases (and have).
 
 ## [Unreleased]
 
+### Added -- `GET /v1/facts` sorts and pages
+
+The list came back in id order with no way to change it and no way to skip rows, so `limit` meant the oldest N, and a caller that wanted the newest page read the whole list and sorted it.
+
+`sort` names the column (`id`, `created_at`, `subject`, `category`, `kind`, `use_count`, `last_used_at`) and `dir` the direction (`asc`, the default, or `desc`). The id follows as a tie-break in the same direction, so the order is total, and nulls sort last either way. An unknown `sort` or `dir` is a 400 rather than a quiet fall back to the default order.
+
+`size` and `offset` ask for one page: `size` rows (50 if unreadable, 200 at most) starting `offset` rows in. The response says whether more follow in `X-Memstore-Has-More`, found by reading one row past the page rather than counting. Unreadable paging values are clamped, not refused. The parsing and the one-row probe are `github.com/infodancer/web/paging`, so the parameters mean here what they mean wherever that package is used. `limit` is unchanged and unpaged, and `offset` works with it; `limit` and `size` together are a 400.
+
+`exclude_kind` (repeatable) leaves kinds out before the page is cut, so hiding a kind does not shorten pages.
+
+Every response now carries `X-Memstore-Sort` with the order applied, for example `created_at desc`. A daemon from before this release ignores all of these parameters and answers 200 with the whole list, and the missing header is how a caller tells. The Go client checks it and returns an error instead of the wrong rows. With none of the new parameters the body is what it was.
+
+In Go, `QueryOpts` gained `SortKey`, `SortDesc`, `Offset` and `ExcludeKinds`. Paging is by offset, not keyset: a fact added or re-sorted between two page fetches can move a neighbour across the boundary.
+
 ### Added -- the daemon can keep whole session transcripts
 
 Until now the daemon kept the text of a session's messages and dropped the rest at upload: tool calls, tool results, everything that says what was done as opposed to what was said about it. The only full copy was the client's own file, which the client deletes after about a month.
