@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -399,7 +400,54 @@ type QueryOpts struct {
 	CreatedBefore   *time.Time       // exclude facts created after this time
 	Limit           int              // max results (0 = no limit)
 	IDs             []int64          // fetch only these specific fact IDs (empty = no filter)
+
+	// ExcludeKinds leaves out facts of these kinds. It is a filter like the
+	// others, applied before Offset and Limit, so a caller that hides a kind
+	// still gets full pages.
+	ExcludeKinds []string
+
+	// SortKey names the column to order by, one of ListSortKeys; empty means
+	// "id". SortDesc reverses it. Whatever the key, the id is appended as a
+	// tie-break in the same direction, so the order is total and a page
+	// boundary that falls inside a run of equal values neither repeats nor
+	// skips a row. Null values (a fact never used has no last_used_at) sort
+	// last in both directions.
+	SortKey  string
+	SortDesc bool
+
+	// Offset skips this many rows of the sorted, filtered list. Paging is by
+	// offset rather than keyset: it works unchanged for every sort key, at the
+	// cost that a row inserted or re-sorted between two page fetches can shift
+	// its neighbours across the boundary.
+	Offset int
 }
+
+// listSortKeys is the closed set of columns List can order by. A key is looked
+// up, never interpolated: each backend maps these names to its own ORDER BY
+// text.
+var listSortKeys = []string{"id", "created_at", "subject", "category", "kind", "use_count", "last_used_at"}
+
+// ListSortKeys returns the sort keys QueryOpts.SortKey accepts.
+func ListSortKeys() []string { return slices.Clone(listSortKeys) }
+
+// ValidListSortKey reports whether key is one List can order by. The empty key
+// is valid and means the default.
+func ValidListSortKey(key string) bool {
+	return key == "" || slices.Contains(listSortKeys, key)
+}
+
+// List paging headers, carried on the GET /v1/facts response. The body is a
+// bare JSON array and stays one, so what a caller needs beyond the rows rides
+// here, as the search telemetry does.
+//
+// ListSortHeader echoes the order applied, as "<key> <asc|desc>". It is sent on
+// every response, so its absence tells a caller the daemon predates sort,
+// offset and exclude_kind and ignored them. ListHasMoreHeader is sent when the
+// request carried a limit, and says whether rows remain past this page.
+const (
+	ListSortHeader    = "X-Memstore-Sort"
+	ListHasMoreHeader = "X-Memstore-Has-More"
+)
 
 // HistoryEntry wraps a Fact with its position in a supersession chain.
 type HistoryEntry struct {

@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/matthewjhunter/memstore"
 )
@@ -95,6 +97,9 @@ func Run(t *testing.T, opts Options) {
 	})
 	t.Run("NumericMetadataComparisonDivergence", func(t *testing.T) {
 		testNumericMetadataComparisonDivergence(t, opts.NewStore(t))
+	})
+	t.Run("ListSortAndPaging", func(t *testing.T) {
+		testListSortAndPaging(t, opts.NewStore(t))
 	})
 	t.Run("UpdateMetadataMergeSemantics", func(t *testing.T) {
 		testUpdateMetadataMergeSemantics(t, opts.NewStore(t))
@@ -733,6 +738,106 @@ func testNumericMetadataComparisonDivergence(t *testing.T, s memstore.Store) {
 	}
 	if gotNonNumeric {
 		t.Error("chapter <= 3 IncludeNull: non-numeric chapter should not match even with IncludeNull")
+	}
+}
+
+// testListSortAndPaging pins the List ordering contract: any key from
+// ListSortKeys sorts in either direction with the id breaking ties in the same
+// direction, so the order is total and an offset walk visits every row exactly
+// once even when a page boundary falls inside a tie; and the filters, including
+// ExcludeKinds, narrow the set before offset and limit apply, so a page is
+// short only when the list has run out.
+func testListSortAndPaging(t *testing.T, s memstore.Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	tie := base.Add(3 * time.Second)
+	// Inserted so that id order and creation order disagree: "g" gets the
+	// highest id and the oldest timestamp. An implementation that orders by id
+	// whatever it is asked fails on it.
+	fixtures := []struct {
+		content, subject, kind string
+		at                     time.Time
+	}{
+		{"a", "paging", "", base.Add(1 * time.Second)},
+		{"b", "paging", "task", base.Add(2 * time.Second)},
+		{"c", "paging", "", tie},
+		{"d", "paging", "", tie},
+		{"e", "other", "", base.Add(4 * time.Second)},
+		{"g", "paging", "", base},
+	}
+	for _, f := range fixtures {
+		if _, err := s.Insert(ctx, memstore.Fact{
+			Content: f.content, Subject: f.subject, Category: "test", Kind: f.kind, CreatedAt: f.at,
+		}); err != nil {
+			t.Fatalf("inserting %q: %v", f.content, err)
+		}
+	}
+
+	list := func(opts memstore.QueryOpts) string {
+		t.Helper()
+		facts, err := s.List(ctx, opts)
+		if err != nil {
+			t.Fatalf("List(%+v): %v", opts, err)
+		}
+		var b strings.Builder
+		for _, f := range facts {
+			b.WriteString(f.Content)
+		}
+		return b.String()
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts memstore.QueryOpts
+		want string
+	}{
+		{"default order is id ascending", memstore.QueryOpts{}, "abcdeg"},
+		{"created_at descending, tie broken by id descending", memstore.QueryOpts{SortKey: "created_at", SortDesc: true}, "edcbag"},
+		{"created_at ascending, tie broken by id ascending", memstore.QueryOpts{SortKey: "created_at"}, "gabcde"},
+		{"id descending", memstore.QueryOpts{SortKey: "id", SortDesc: true}, "gedcba"},
+		{"subject ascending", memstore.QueryOpts{SortKey: "subject"}, "eabcdg"},
+		{"subject descending", memstore.QueryOpts{SortKey: "subject", SortDesc: true}, "gdcbae"},
+		{"limit takes from the top of the sorted list", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Limit: 3}, "edc"},
+		{"offset without a sort pages the default order", memstore.QueryOpts{Offset: 2, Limit: 2}, "cd"},
+		{"offset without a limit returns the rest", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Offset: 4}, "ag"},
+		{"offset past the end is empty, not an error", memstore.QueryOpts{Offset: 50, Limit: 2}, ""},
+		{"an excluded kind does not shorten a page", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, ExcludeKinds: []string{"task"}, Limit: 4}, "edca"},
+		{"exclusions combine with a subject filter", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Subject: "paging", ExcludeKinds: []string{"task", "absent"}}, "dcag"},
+		{"exclusions work in the default order", memstore.QueryOpts{ExcludeKinds: []string{"task"}}, "acdeg"},
+		{"kind filter with a sort", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Kind: "task"}, "b"},
+	} {
+		if got := list(tc.opts); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Walk the whole list two rows at a time. The first boundary falls between
+	// "d" and "c", which share a timestamp.
+	var walked string
+	for offset := 0; offset <= len(fixtures); offset += 2 {
+		walked += list(memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Limit: 2, Offset: offset})
+	}
+	if walked != "edcbag" {
+		t.Errorf("offset walk = %q, want %q", walked, "edcbag")
+	}
+
+	// Every advertised key is accepted in both directions and loses no rows,
+	// which a nullable column sorted without care would.
+	for _, key := range memstore.ListSortKeys() {
+		for _, desc := range []bool{false, true} {
+			if got := list(memstore.QueryOpts{SortKey: key, SortDesc: desc}); len(got) != len(fixtures) {
+				t.Errorf("sort %q desc=%v returned %d rows, want %d", key, desc, len(got), len(fixtures))
+			}
+		}
+	}
+
+	if _, err := s.List(ctx, memstore.QueryOpts{SortKey: "content; DROP TABLE memstore_facts"}); err == nil {
+		t.Error("List with an unknown sort key: want an error, got none")
+	}
+	if _, err := s.List(ctx, memstore.QueryOpts{Offset: -1}); err == nil {
+		t.Error("List with a negative offset: want an error, got none")
 	}
 }
 

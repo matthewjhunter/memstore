@@ -1546,7 +1546,8 @@ func (s *PostgresStore) Get(ctx context.Context, id int64) (*memstore.Fact, erro
 	return f, nil
 }
 
-// List returns facts matching the given filters, ordered by ID.
+// List returns facts matching the given filters, ordered by ID unless
+// opts.SortKey says otherwise.
 func (s *PostgresStore) List(ctx context.Context, opts memstore.QueryOpts) ([]memstore.Fact, error) {
 	var b queryBuilder
 	b.write(`SELECT ` + factColumns + ` FROM memstore_facts WHERE 1=1` + s.readableSQL(""))
@@ -1576,11 +1577,25 @@ func (s *PostgresStore) List(ctx context.Context, opts memstore.QueryOpts) ([]me
 		return nil, err
 	}
 	appendTemporalFilters(&b, "", opts.CreatedAfter, opts.CreatedBefore)
+	if len(opts.ExcludeKinds) > 0 {
+		b.write(` AND kind <> ALL(`, opts.ExcludeKinds)
+		b.q += `::text[])`
+	}
 
-	b.q += ` ORDER BY id`
+	orderBy, err := listOrderBy(opts.SortKey, opts.SortDesc)
+	if err != nil {
+		return nil, err
+	}
+	b.q += orderBy
 
 	if opts.Limit > 0 {
 		b.write(` LIMIT `, opts.Limit)
+	}
+	if opts.Offset < 0 {
+		return nil, fmt.Errorf("pgstore: listing facts: negative offset %d", opts.Offset)
+	}
+	if opts.Offset > 0 {
+		b.write(` OFFSET `, opts.Offset)
 	}
 
 	rows, err := s.pool.Query(ctx, b.q, b.args...)
@@ -1590,6 +1605,43 @@ func (s *PostgresStore) List(ctx context.Context, opts memstore.QueryOpts) ([]me
 	defer rows.Close()
 
 	return scanFacts(rows)
+}
+
+// listSortColumns maps each key of memstore.ListSortKeys to the column it
+// orders by. The key a caller sends selects an entry and is never written into
+// the query, so an unknown or hostile key cannot reach the SQL.
+// TestListSortColumnsCoverEveryKey pins that the two lists agree.
+var listSortColumns = map[string]string{
+	"id":           "id",
+	"created_at":   "created_at",
+	"subject":      "subject",
+	"category":     "category",
+	"kind":         "kind",
+	"use_count":    "use_count",
+	"last_used_at": "last_used_at",
+}
+
+// listOrderBy builds List's ORDER BY clause. The id follows every other key as
+// a tie-break in the same direction, which makes the order total: without it
+// rows sharing a value come back in whatever order the plan produces, and
+// offset paging over them can repeat one row and drop another. NULLS LAST is
+// spelled out because Postgres otherwise puts nulls first when descending.
+func listOrderBy(key string, desc bool) (string, error) {
+	if key == "" {
+		key = "id"
+	}
+	col, ok := listSortColumns[key]
+	if !ok {
+		return "", fmt.Errorf("pgstore: listing facts: unknown sort key %q", key)
+	}
+	dir := "ASC"
+	if desc {
+		dir = "DESC"
+	}
+	if col == "id" {
+		return ` ORDER BY id ` + dir, nil
+	}
+	return ` ORDER BY ` + col + ` ` + dir + ` NULLS LAST, id ` + dir, nil
 }
 
 // BySubject returns facts for a given subject.
