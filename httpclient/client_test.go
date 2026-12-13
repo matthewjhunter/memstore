@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -733,5 +735,70 @@ func TestClient_ListSortOffsetExclude(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// The windowed list methods send their window and get back exactly the rows
+// the whole list has at those positions.
+func TestClient_WindowedLists(t *testing.T) {
+	c := newTestClient(t)
+	ctx := context.Background()
+
+	var chain []int64
+	for i := 1; i <= 4; i++ {
+		id, err := c.Insert(ctx, memstore.Fact{
+			Content: fmt.Sprintf("v%d", i), Subject: "windowed", Category: "test", Subsystem: fmt.Sprintf("s%d", i),
+		})
+		if err != nil {
+			t.Fatalf("insert v%d: %v", i, err)
+		}
+		chain = append(chain, id)
+	}
+	for i := 1; i < 4; i++ {
+		if _, err := c.LinkFacts(ctx, chain[0], chain[i], "ref", false, fmt.Sprintf("l%d", i), nil); err != nil {
+			t.Fatalf("LinkFacts: %v", err)
+		}
+	}
+
+	subs, err := c.SubsystemsPage(ctx, "windowed", memstore.Window{Limit: 2, Offset: 1})
+	if err != nil {
+		t.Fatalf("SubsystemsPage: %v", err)
+	}
+	if got := strings.Join(subs, " "); got != "s2 s3" {
+		t.Errorf("SubsystemsPage 2@1 = %q, want %q", got, "s2 s3")
+	}
+
+	links, err := c.LinksPage(ctx, chain[0], memstore.LinkOutbound, memstore.Window{Limit: 1, Offset: 2}, "ref")
+	if err != nil {
+		t.Fatalf("LinksPage: %v", err)
+	}
+	if len(links) != 1 || links[0].Label != "l3" {
+		t.Errorf("LinksPage 1@2 = %+v, want the one link l3", links)
+	}
+
+	for i := 1; i < 4; i++ {
+		if err := c.Supersede(ctx, chain[i-1], chain[i]); err != nil {
+			t.Fatalf("Supersede: %v", err)
+		}
+	}
+	for name, args := range map[string]struct {
+		id      int64
+		subject string
+	}{"chain": {chain[1], ""}, "subject": {0, "windowed"}} {
+		entries, err := c.HistoryPage(ctx, args.id, args.subject, memstore.Window{Limit: 2, Offset: 1})
+		if err != nil {
+			t.Fatalf("HistoryPage (%s): %v", name, err)
+		}
+		if len(entries) != 2 || entries[0].Fact.Content != "v2" || entries[0].Position != 1 || entries[1].Fact.Content != "v3" || entries[0].ChainLength != 4 {
+			t.Errorf("HistoryPage (%s) 2@1 = %+v, want v2 and v3 at positions 1 and 2 of 4", name, entries)
+		}
+	}
+	whole, err := c.History(ctx, chain[0], "")
+	if err != nil || len(whole) != 4 {
+		t.Errorf("History: %d entries, err %v; want 4", len(whole), err)
+	}
+
+	if _, err := c.HistoryPage(ctx, chain[0], "", memstore.Window{Offset: -1}); err == nil {
+		t.Error("HistoryPage with a negative offset: want an error, got none")
 	}
 }

@@ -570,10 +570,6 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		Subsystem:  q.Get("subsystem"),
 		OnlyActive: q.Get("active") != "false",
 	}
-	if v := q.Get("limit"); v != "" {
-		n, _ := strconv.Atoi(v)
-		opts.Limit = n
-	}
 	sort, err := paging.ParseSort(r, paging.Sort{Key: "id"}, memstore.ListSortKeys()...)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, `invalid sort or dir: sort is one of `+
@@ -588,13 +584,6 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		opts.ExcludeKinds = kinds
 	}
-	paged := q.Has("size")
-	if paged && q.Has("limit") {
-		writeError(w, http.StatusBadRequest, "limit and size are two ways to ask for a page: send one")
-		return
-	}
-	pp := paging.ParseParams(r, listDefaultPageSize, listMaxPageSize)
-	opts.Offset = pp.Offset
 	if v := q.Get("metadata_filters"); v != "" {
 		if err := json.Unmarshal([]byte(v), &opts.MetadataFilters); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid metadata_filters: "+err.Error())
@@ -629,40 +618,12 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	store := storeFromCtx(r.Context(), h.store)
-	if !paged {
-		facts, err := store.List(r.Context(), opts)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, facts)
-		return
-	}
-
-	// A request with ?size= gets one page as the shared paging envelope, with
-	// the same prev/next signal in a Link header.
-	page, err := paging.Paginate(pp, func(limit, offset int) ([]memstore.Fact, error) {
+	serveList(w, r, func(win memstore.Window) ([]memstore.Fact, error) {
 		o := opts
-		o.Limit, o.Offset = limit, offset
+		o.Limit, o.Offset = win.Limit, win.Offset
 		return store.List(r.Context(), o)
 	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if link := page.LinkHeader(r.URL); link != "" {
-		w.Header().Set("Link", link)
-	}
-	writeJSON(w, http.StatusOK, page)
 }
-
-// Page size bounds for GET /v1/facts when the request asks for a page with
-// ?size=. A request without it is not paged and is bounded only by ?limit=, as
-// it was before paging existed.
-const (
-	listDefaultPageSize = 50
-	listMaxPageSize     = 200
-)
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt64(r, w, "id")
@@ -781,12 +742,10 @@ func (h *Handler) handleHistoryByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	entries, err := storeFromCtx(r.Context(), h.store).History(r.Context(), id, "")
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, entries)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.HistoryEntry, error) {
+		return store.HistoryPage(r.Context(), id, "", win)
+	})
 }
 
 func (h *Handler) handleHistoryBySubject(w http.ResponseWriter, r *http.Request) {
@@ -795,12 +754,10 @@ func (h *Handler) handleHistoryBySubject(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "subject is required")
 		return
 	}
-	entries, err := storeFromCtx(r.Context(), h.store).History(r.Context(), 0, subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, entries)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.HistoryEntry, error) {
+		return store.HistoryPage(r.Context(), 0, subject, win)
+	})
 }
 
 // --- Search ---
@@ -927,12 +884,10 @@ func (s *searchRequest) opts() memstore.SearchOpts {
 
 func (h *Handler) handleListSubsystems(w http.ResponseWriter, r *http.Request) {
 	subject := r.URL.Query().Get("subject")
-	subs, err := storeFromCtx(r.Context(), h.store).ListSubsystems(r.Context(), subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, subs)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]string, error) {
+		return store.SubsystemsPage(r.Context(), subject, win)
+	})
 }
 
 // --- Links ---
@@ -995,12 +950,10 @@ func (h *Handler) handleGetLinks(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("types"); v != "" {
 		linkTypes = strings.Split(v, ",")
 	}
-	links, err := storeFromCtx(r.Context(), h.store).GetLinks(r.Context(), factID, dir, linkTypes...)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, links)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.Link, error) {
+		return store.LinksPage(r.Context(), factID, dir, win, linkTypes...)
+	})
 }
 
 func (h *Handler) handleUpdateLink(w http.ResponseWriter, r *http.Request) {
