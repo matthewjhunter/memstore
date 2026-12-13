@@ -765,12 +765,30 @@ func loadClientCAs(path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-// buildVersion is the module version the toolchain stamped into this binary:
-// a tag for a build of one, otherwise a pseudo-version naming the commit, with
-// "+dirty" when the tree had uncommitted changes. It is empty for a binary
-// built without that information, and then the daemon announces no version.
+// version is set at link time by a build that knows what it is building and
+// cannot rely on the toolchain to find out:
+//
+//	go build -ldflags "-X main.version=v0.6.1" ./cmd/memstored
+//
+// The container image is such a build. Its build context has no .git
+// directory, so the toolchain stamps nothing and the binary would otherwise
+// announce no version at all.
+var version string
+
+// buildVersion is the version this daemon announces. A version set at link
+// time wins. Otherwise it is the module version the toolchain stamped in: a
+// tag for a build of one, or a pseudo-version naming the commit, with "+dirty"
+// when the tree had uncommitted changes. It is empty when neither is known,
+// and then the daemon announces nothing.
 func buildVersion() string {
-	info, ok := debug.ReadBuildInfo()
+	return resolveVersion(version, debug.ReadBuildInfo)
+}
+
+func resolveVersion(linked string, readBuildInfo func() (*debug.BuildInfo, bool)) string {
+	if linked != "" {
+		return linked
+	}
+	info, ok := readBuildInfo()
 	if !ok || info.Main.Version == "(devel)" {
 		return ""
 	}

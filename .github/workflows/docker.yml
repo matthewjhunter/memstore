@@ -32,11 +32,29 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
 
+      # What the daemon will call itself: the tag for a release build, the
+      # commit otherwise. Passed through env, not interpolated into the
+      # script, so a ref name is data and never shell.
+      - name: Daemon version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "version=$REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${SHA:0:12}" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: docker/build-push-action@v7
         id: build
         with:
           context: .
           push: true
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 

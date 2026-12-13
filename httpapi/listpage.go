@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/infodancer/web/paging"
@@ -21,7 +22,8 @@ const (
 //
 //   - With ?size= the response is one page: the shared paging envelope
 //     ({items, offset, page_size, has_prev, has_next}) and an RFC 8288 Link
-//     header carrying the same prev/next signal. ?offset= picks the page.
+//     header carrying the same prev/next signal as query-only references.
+//     ?offset= picks the page.
 //   - Without it the response is the bare JSON array these endpoints have
 //     always returned, capped by ?limit= and skipped by ?offset= when given.
 //
@@ -62,7 +64,12 @@ func serveList[T any](w http.ResponseWriter, r *http.Request, fetch func(memstor
 		writeStoreError(w, err)
 		return
 	}
-	if link := page.LinkHeader(r.URL); link != "" {
+	// The Link targets carry the query alone ("?offset=50&size=25"), which a
+	// client resolves against the URL it requested, keeping that URL's path.
+	// They must not name a path: the API is mounted under a prefix it cannot
+	// see (Mount strips it), so r.URL.Path here is not the path the client
+	// used, and a target built from it leads outside the mount.
+	if link := page.LinkHeader(&url.URL{RawQuery: r.URL.RawQuery}); link != "" {
 		w.Header().Set("Link", link)
 	}
 	writeJSON(w, http.StatusOK, page)

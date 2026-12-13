@@ -89,28 +89,28 @@ func TestList_Paged(t *testing.T) {
 		link             string
 	}{
 		{"first page", "dir=asc&size=2&sort=created_at", "ab", 0, 2, false, true,
-			`<` + base + `dir=asc&offset=2&size=2&sort=created_at>; rel="next"`},
+			`<?dir=asc&offset=2&size=2&sort=created_at>; rel="next"`},
 		{"second page", "dir=asc&offset=2&size=2&sort=created_at", "cd", 2, 2, true, true,
-			`<` + base + `dir=asc&size=2&sort=created_at>; rel="prev", <` + base + `dir=asc&offset=4&size=2&sort=created_at>; rel="next"`},
+			`<?dir=asc&size=2&sort=created_at>; rel="prev", <?dir=asc&offset=4&size=2&sort=created_at>; rel="next"`},
 		{"last page, short", "offset=4&size=2&sort=created_at", "e", 4, 2, true, false,
-			`<` + base + `offset=2&size=2&sort=created_at>; rel="prev"`},
+			`<?offset=2&size=2&sort=created_at>; rel="prev"`},
 		// Five rows in pages of five: the page is full and nothing follows it.
 		// Reading "full page" as "more to come" would send the caller for an
 		// empty one.
 		{"exactly full only page", "size=5&sort=created_at", "abcde", 0, 5, false, false, ""},
 		{"offset past the end", "offset=40&size=2", "", 40, 2, true, false,
-			`<` + base + `offset=38&size=2>; rel="prev"`},
+			`<?offset=38&size=2>; rel="prev"`},
 		{"excluded kind does not shorten the page", "exclude_kind=task&size=3&sort=created_at", "abd", 0, 3, false, true,
-			`<` + base + `exclude_kind=task&offset=3&size=3&sort=created_at>; rel="next"`},
+			`<?exclude_kind=task&offset=3&size=3&sort=created_at>; rel="next"`},
 		// Paging input is clamped rather than refused, as the shared paging
 		// package does wherever it is used. The envelope reports what was
 		// applied.
 		{"oversized page is capped", "size=100000", "edcba", 0, 200, false, false, ""},
 		{"unreadable size falls back to the default", "size=lots", "edcba", 0, 50, false, false, ""},
 		{"unreadable offset is the first page", "offset=two&size=2", "ed", 0, 2, false, true,
-			`<` + base + `offset=2&size=2>; rel="next"`},
+			`<?offset=2&size=2>; rel="next"`},
 		{"negative offset is the first page", "offset=-4&size=2", "ed", 0, 2, false, true,
-			`<` + base + `offset=2&size=2>; rel="next"`},
+			`<?offset=2&size=2>; rel="next"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := doJSON(t, h, "GET", base+tc.query, nil)
