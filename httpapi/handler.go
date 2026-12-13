@@ -14,11 +14,13 @@ import (
 	"github.com/matthewjhunter/memstore/internal/rawstore"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/infodancer/smoke"
+	"github.com/infodancer/web/paging"
 	"github.com/matthewjhunter/go-embedding"
 	"github.com/matthewjhunter/memstore"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -556,6 +558,33 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(v)
 		opts.Limit = n
 	}
+	if !memstore.ValidListSortKey(q.Get("sort")) {
+		writeError(w, http.StatusBadRequest, "invalid sort: want one of "+strings.Join(memstore.ListSortKeys(), ", "))
+		return
+	}
+	opts.SortKey = q.Get("sort")
+	switch q.Get("dir") {
+	case "", "asc":
+	case "desc":
+		opts.SortDesc = true
+	default:
+		writeError(w, http.StatusBadRequest, `invalid dir: want "asc" or "desc"`)
+		return
+	}
+	if kinds, ok := q["exclude_kind"]; ok {
+		if slices.Contains(kinds, "") {
+			writeError(w, http.StatusBadRequest, "invalid exclude_kind: empty value")
+			return
+		}
+		opts.ExcludeKinds = kinds
+	}
+	paged := q.Has("size")
+	if paged && q.Has("limit") {
+		writeError(w, http.StatusBadRequest, "limit and size are two ways to ask for a page: send one")
+		return
+	}
+	pp := paging.ParseParams(r, listDefaultPageSize, listMaxPageSize)
+	opts.Offset = pp.Offset
 	if v := q.Get("metadata_filters"); v != "" {
 		if err := json.Unmarshal([]byte(v), &opts.MetadataFilters); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid metadata_filters: "+err.Error())
@@ -589,12 +618,48 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		opts.CreatedBefore = &t
 	}
 
-	facts, err := storeFromCtx(r.Context(), h.store).List(r.Context(), opts)
+	store := storeFromCtx(r.Context(), h.store)
+	var facts []memstore.Fact
+	var err error
+	if paged {
+		var page paging.Page[memstore.Fact]
+		page, err = paging.Paginate(pp, func(limit, offset int) ([]memstore.Fact, error) {
+			o := opts
+			o.Limit, o.Offset = limit, offset
+			return store.List(r.Context(), o)
+		})
+		facts = page.Items
+		w.Header().Set(memstore.ListHasMoreHeader, strconv.FormatBool(page.HasNext))
+	} else {
+		facts, err = store.List(r.Context(), opts)
+	}
 	if err != nil {
+		w.Header().Del(memstore.ListHasMoreHeader)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	w.Header().Set(memstore.ListSortHeader, listSortHeaderValue(opts))
 	writeJSON(w, http.StatusOK, facts)
+}
+
+// Page size bounds for GET /v1/facts when the request asks for a page with
+// ?size=. A request without it is not paged and is bounded only by ?limit=, as
+// it was before paging existed.
+const (
+	listDefaultPageSize = 50
+	listMaxPageSize     = 200
+)
+
+// listSortHeaderValue renders the order a list was returned in.
+func listSortHeaderValue(opts memstore.QueryOpts) string {
+	key, dir := opts.SortKey, "asc"
+	if key == "" {
+		key = "id"
+	}
+	if opts.SortDesc {
+		dir = "desc"
+	}
+	return key + " " + dir
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
