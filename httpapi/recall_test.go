@@ -846,6 +846,9 @@ func (m *mockSessionStore) StoreHint(context.Context, memstore.ContextHint) (int
 func (m *mockSessionStore) GetPendingHints(context.Context, string, string) ([]memstore.ContextHint, error) {
 	return nil, nil
 }
+func (m *mockSessionStore) PendingHintsPage(context.Context, string, string, memstore.Window) ([]memstore.ContextHint, error) {
+	return nil, nil
+}
 func (m *mockSessionStore) MarkHintConsumed(context.Context, int64) error { return nil }
 func (m *mockSessionStore) RecordInjection(_ context.Context, sessionID, refID, refType string, rank int) error {
 	m.injections = append(m.injections, mockInjection{sessionID, refID, refType, rank})

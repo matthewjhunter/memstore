@@ -101,6 +101,9 @@ func Run(t *testing.T, opts Options) {
 	t.Run("ListSortAndPaging", func(t *testing.T) {
 		testListSortAndPaging(t, opts.NewStore(t))
 	})
+	t.Run("WindowedLists", func(t *testing.T) {
+		testWindowedLists(t, opts.NewStore(t))
+	})
 	t.Run("UpdateMetadataMergeSemantics", func(t *testing.T) {
 		testUpdateMetadataMergeSemantics(t, opts.NewStore(t))
 	})
@@ -838,6 +841,167 @@ func testListSortAndPaging(t *testing.T, s memstore.Store) {
 	}
 	if _, err := s.List(ctx, memstore.QueryOpts{Offset: -1}); err == nil {
 		t.Error("List with a negative offset: want an error, got none")
+	}
+}
+
+// testWindowedLists pins the Window contract on the list methods that take
+// one: the zero Window is the whole list, a Window returns exactly the rows the
+// whole list has at those positions, an offset past the end is an empty result
+// and not an error, and a negative offset is refused.
+func testWindowedLists(t *testing.T, s memstore.Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	insert := func(content, subject, subsystem string) int64 {
+		t.Helper()
+		id, err := s.Insert(ctx, memstore.Fact{Content: content, Subject: subject, Category: "test", Subsystem: subsystem})
+		if err != nil {
+			t.Fatalf("inserting %q: %v", content, err)
+		}
+		return id
+	}
+
+	// A chain of four versions, v1 <- v2 <- v3 <- v4, plus a bystander under
+	// the same subject that belongs to no chain.
+	var chain []int64
+	for i := 1; i <= 4; i++ {
+		chain = append(chain, insert(fmt.Sprintf("v%d", i), "windowed", ""))
+		if i > 1 {
+			if err := s.Supersede(ctx, chain[i-2], chain[i-1]); err != nil {
+				t.Fatalf("Supersede v%d -> v%d: %v", i-1, i, err)
+			}
+		}
+	}
+	insert("bystander", "windowed", "")
+
+	historyString := func(entries []memstore.HistoryEntry) string {
+		var b strings.Builder
+		for _, e := range entries {
+			fmt.Fprintf(&b, "%s@%d/%d ", e.Fact.Content, e.Position, e.ChainLength)
+		}
+		return strings.TrimSpace(b.String())
+	}
+	history := func(id int64, subject string, w memstore.Window) string {
+		t.Helper()
+		entries, err := s.HistoryPage(ctx, id, subject, w)
+		if err != nil {
+			t.Fatalf("HistoryPage(%d, %q, %+v): %v", id, subject, w, err)
+		}
+		return historyString(entries)
+	}
+
+	// The chain, asked for from each of its members: the window is over the
+	// chain, oldest first, wherever the walk started.
+	for _, id := range chain {
+		if got, want := history(id, "", memstore.Window{}), "v1@0/4 v2@1/4 v3@2/4 v4@3/4"; got != want {
+			t.Errorf("chain from %d, whole = %q, want %q", id, got, want)
+		}
+		if got, want := history(id, "", memstore.Window{Limit: 2, Offset: 1}), "v2@1/4 v3@2/4"; got != want {
+			t.Errorf("chain from %d, window 2@1 = %q, want %q", id, got, want)
+		}
+	}
+	if got, want := history(chain[0], "", memstore.Window{Offset: 3}), "v4@3/4"; got != want {
+		t.Errorf("chain, offset 3 = %q, want %q", got, want)
+	}
+	if got := history(chain[0], "", memstore.Window{Limit: 2, Offset: 9}); got != "" {
+		t.Errorf("chain, offset past the end = %q, want empty", got)
+	}
+	// A fact that does not exist is not found, whatever the window says: an
+	// empty page must not stand in for a missing fact.
+	if _, err := s.HistoryPage(ctx, 1<<40, "", memstore.Window{Limit: 2, Offset: 9}); !errors.Is(err, memstore.ErrNotFound) {
+		t.Errorf("HistoryPage of a missing fact: err = %v, want ErrNotFound", err)
+	}
+
+	whole, err := s.History(ctx, chain[2], "")
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if got, want := historyString(whole), "v1@0/4 v2@1/4 v3@2/4 v4@3/4"; got != want {
+		t.Errorf("History = %q, want %q", got, want)
+	}
+
+	// By subject: every fact under it in creation order.
+	if got, want := history(0, "windowed", memstore.Window{}), "v1@0/5 v2@1/5 v3@2/5 v4@3/5 bystander@4/5"; got != want {
+		t.Errorf("subject, whole = %q, want %q", got, want)
+	}
+	if got, want := history(0, "windowed", memstore.Window{Limit: 2, Offset: 3}), "v4@3/5 bystander@4/5"; got != want {
+		t.Errorf("subject, window 2@3 = %q, want %q", got, want)
+	}
+	if got := history(0, "windowed", memstore.Window{Limit: 2, Offset: 9}); got != "" {
+		t.Errorf("subject, offset past the end = %q, want empty", got)
+	}
+
+	// Subsystems: distinct names in name order.
+	for _, name := range []string{"delta", "alpha", "charlie", "bravo", "alpha"} {
+		insert("in "+name, "windowed-subsystems", name)
+	}
+	subsystems := func(w memstore.Window) string {
+		t.Helper()
+		got, err := s.SubsystemsPage(ctx, "windowed-subsystems", w)
+		if err != nil {
+			t.Fatalf("SubsystemsPage(%+v): %v", w, err)
+		}
+		return strings.Join(got, " ")
+	}
+	if got, want := subsystems(memstore.Window{}), "alpha bravo charlie delta"; got != want {
+		t.Errorf("subsystems, whole = %q, want %q", got, want)
+	}
+	if got, want := subsystems(memstore.Window{Limit: 2, Offset: 1}), "bravo charlie"; got != want {
+		t.Errorf("subsystems, window 2@1 = %q, want %q", got, want)
+	}
+	if got := subsystems(memstore.Window{Offset: 9}); got != "" {
+		t.Errorf("subsystems, offset past the end = %q, want empty", got)
+	}
+
+	// Links: four edges out of one fact, in id order.
+	hub := insert("hub", "windowed-links", "")
+	var labels []string
+	for i := 1; i <= 4; i++ {
+		spoke := insert(fmt.Sprintf("spoke %d", i), "windowed-links", "")
+		linkType := "odd"
+		if i%2 == 0 {
+			linkType = "even"
+		}
+		label := fmt.Sprintf("l%d", i)
+		if _, err := s.LinkFacts(ctx, hub, spoke, linkType, false, label, nil); err != nil {
+			t.Fatalf("LinkFacts %s: %v", label, err)
+		}
+		labels = append(labels, label)
+	}
+	links := func(w memstore.Window, types ...string) string {
+		t.Helper()
+		got, err := s.LinksPage(ctx, hub, memstore.LinkOutbound, w, types...)
+		if err != nil {
+			t.Fatalf("LinksPage(%+v, %v): %v", w, types, err)
+		}
+		var out []string
+		for _, l := range got {
+			out = append(out, l.Label)
+		}
+		return strings.Join(out, " ")
+	}
+	if got, want := links(memstore.Window{}), strings.Join(labels, " "); got != want {
+		t.Errorf("links, whole = %q, want %q", got, want)
+	}
+	if got, want := links(memstore.Window{Limit: 2, Offset: 1}), "l2 l3"; got != want {
+		t.Errorf("links, window 2@1 = %q, want %q", got, want)
+	}
+	// The window counts rows that pass the type filter, not rows before it.
+	if got, want := links(memstore.Window{Limit: 1, Offset: 1}, "even"), "l4"; got != want {
+		t.Errorf("links of one type, window 1@1 = %q, want %q", got, want)
+	}
+
+	if _, err := s.HistoryPage(ctx, 0, "windowed", memstore.Window{Offset: -1}); err == nil {
+		t.Error("HistoryPage with a negative offset: want an error, got none")
+	}
+	if _, err := s.HistoryPage(ctx, chain[0], "", memstore.Window{Offset: -1}); err == nil {
+		t.Error("HistoryPage of a chain with a negative offset: want an error, got none")
+	}
+	if _, err := s.SubsystemsPage(ctx, "", memstore.Window{Offset: -1}); err == nil {
+		t.Error("SubsystemsPage with a negative offset: want an error, got none")
+	}
+	if _, err := s.LinksPage(ctx, hub, memstore.LinkBoth, memstore.Window{Offset: -1}); err == nil {
+		t.Error("LinksPage with a negative offset: want an error, got none")
 	}
 }
 

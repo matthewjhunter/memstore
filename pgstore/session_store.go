@@ -765,8 +765,27 @@ func scanHints(rows interface {
 // ordered by relevance*desirability desc. Either parameter may be empty.
 // Scoped-read: filters AND user_id = s.userID when userID != 0.
 func (s *SessionStore) GetPendingHints(ctx context.Context, sessionID, cwd string) ([]memstore.ContextHint, error) {
+	return s.PendingHintsPage(ctx, sessionID, cwd, memstore.Window{})
+}
+
+// PendingHintsPage is GetPendingHints restricted to a window. The hint id
+// follows the score in the order, newest first, so that hints with equal
+// scores have a fixed place and an offset means the same rows each time.
+func (s *SessionStore) PendingHintsPage(ctx context.Context, sessionID, cwd string, w memstore.Window) ([]memstore.ContextHint, error) {
+	if w.Offset < 0 {
+		return nil, fmt.Errorf("pgstore: pending hints: negative offset %d", w.Offset)
+	}
 	args := []any{sessionID, normalizeCWD(cwd), HintTTL.String()}
 	userWhere, args := s.userClause("AND", args)
+	window := ""
+	if w.Limit > 0 {
+		args = append(args, w.Limit)
+		window += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	if w.Offset > 0 {
+		args = append(args, w.Offset)
+		window += fmt.Sprintf(" OFFSET $%d", len(args))
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, session_id, cwd, turn_index, hint_text,
 		       ref_ids, retrieved_ids, candidate_scores,
@@ -777,8 +796,7 @@ func (s *SessionStore) GetPendingHints(ctx context.Context, sessionID, cwd strin
 		  AND created_at > now() - $3::interval
 		  AND (($1 != '' AND session_id = $1) OR ($2 != '' AND cwd = $2))`+
 		userWhere+`
-		ORDER BY (relevance * desirability) DESC
-	`, args...)
+		ORDER BY (relevance * desirability) DESC, id DESC`+window, args...)
 	if err != nil {
 		return nil, err
 	}

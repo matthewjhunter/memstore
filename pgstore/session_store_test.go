@@ -572,3 +572,61 @@ func TestRecordTaskSelection_EmptyAndNil(t *testing.T) {
 		t.Errorf("stats = %+v, want 2 selections holding 0 slots", st)
 	}
 }
+
+// PendingHintsPage cuts its window from the same best-first order
+// GetPendingHints returns, and that order is total: two hints with the same
+// score keep their relative place, so an offset names the same rows each call.
+func TestPendingHintsPage(t *testing.T) {
+	ss, _ := newTestSessionStore(t)
+	ctx := context.Background()
+
+	// h2 and h3 tie on score; the later one sorts first.
+	for _, h := range []struct {
+		text      string
+		relevance float64
+	}{{"h1", 0.9}, {"h2", 0.5}, {"h3", 0.5}, {"h4", 0.1}} {
+		if _, err := ss.StoreHint(ctx, memstore.ContextHint{
+			SessionID: "window", CWD: "/proj/window", HintText: h.text, Relevance: h.relevance, Desirability: 1,
+		}); err != nil {
+			t.Fatalf("StoreHint %s: %v", h.text, err)
+		}
+	}
+
+	page := func(w memstore.Window) string {
+		t.Helper()
+		hints, err := ss.PendingHintsPage(ctx, "window", "", w)
+		if err != nil {
+			t.Fatalf("PendingHintsPage(%+v): %v", w, err)
+		}
+		var out []string
+		for _, h := range hints {
+			out = append(out, h.HintText)
+		}
+		return strings.Join(out, " ")
+	}
+
+	whole, err := ss.GetPendingHints(ctx, "window", "")
+	if err != nil {
+		t.Fatalf("GetPendingHints: %v", err)
+	}
+	if len(whole) != 4 {
+		t.Fatalf("GetPendingHints returned %d hints, want 4", len(whole))
+	}
+	for _, tc := range []struct {
+		w    memstore.Window
+		want string
+	}{
+		{memstore.Window{}, "h1 h3 h2 h4"},
+		{memstore.Window{Limit: 2}, "h1 h3"},
+		{memstore.Window{Limit: 2, Offset: 1}, "h3 h2"},
+		{memstore.Window{Offset: 3}, "h4"},
+		{memstore.Window{Limit: 2, Offset: 9}, ""},
+	} {
+		if got := page(tc.w); got != tc.want {
+			t.Errorf("window %+v = %q, want %q", tc.w, got, tc.want)
+		}
+	}
+	if _, err := ss.PendingHintsPage(ctx, "window", "", memstore.Window{Offset: -1}); err == nil {
+		t.Error("PendingHintsPage with a negative offset: want an error, got none")
+	}
+}

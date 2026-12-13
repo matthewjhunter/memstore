@@ -71,12 +71,15 @@ type ReadableStore interface {
 	ActiveCount(ctx context.Context) (int64, error)
 	Breakdown(ctx context.Context) (FactBreakdown, error)
 	History(ctx context.Context, id int64, subject string) ([]HistoryEntry, error)
+	HistoryPage(ctx context.Context, id int64, subject string, w Window) ([]HistoryEntry, error)
 	Search(ctx context.Context, query string, opts SearchOpts) ([]SearchResult, error)
 	SearchBatch(ctx context.Context, queries []string, opts SearchOpts) ([][]SearchResult, error)
 	SearchFTS(ctx context.Context, query string, opts SearchOpts) ([]SearchResult, error)
 	ListSubsystems(ctx context.Context, subject string) ([]string, error)
+	SubsystemsPage(ctx context.Context, subject string, w Window) ([]string, error)
 	GetLink(ctx context.Context, linkID int64) (*Link, error)
 	GetLinks(ctx context.Context, factID int64, direction LinkDirection, linkTypes ...string) ([]Link, error)
+	LinksPage(ctx context.Context, factID int64, direction LinkDirection, w Window, linkTypes ...string) ([]Link, error)
 
 	// Touch bumps use_count for facts the caller was served. See the type
 	// comment for why read telemetry lives on the read handle.

@@ -23,6 +23,15 @@ func (s *hintSessionStore) GetPendingHints(_ context.Context, sessionID, cwd str
 	return s.hints, nil
 }
 
+func (s *hintSessionStore) PendingHintsPage(_ context.Context, sessionID, cwd string, w memstore.Window) ([]memstore.ContextHint, error) {
+	s.gotSession, s.gotCWD = sessionID, cwd
+	hints := s.hints[min(w.Offset, len(s.hints)):]
+	if w.Limit > 0 {
+		hints = hints[:min(w.Limit, len(hints))]
+	}
+	return hints, nil
+}
+
 type renderedHints struct {
 	Context string  `json:"context"`
 	IDs     []int64 `json:"ids"`
