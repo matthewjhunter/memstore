@@ -693,3 +693,73 @@ func TestClient_StoreImportFromSQLiteExport(t *testing.T) {
 		t.Errorf("link metadata = %s (err %v), want w=1", links[0].Metadata, err)
 	}
 }
+
+// List's sort, offset and kind exclusion cross the wire and come back applied.
+func TestClient_ListSortOffsetExclude(t *testing.T) {
+	c := newTestClient(t)
+	ctx := context.Background()
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	for i, f := range []struct{ content, kind string }{
+		{"e", ""}, {"d", ""}, {"c", "task"}, {"b", ""}, {"a", ""},
+	} {
+		if _, err := c.Insert(ctx, memstore.Fact{
+			Content: f.content, Subject: "paging", Category: "test", Kind: f.kind,
+			CreatedAt: base.Add(-time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("inserting %q: %v", f.content, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts memstore.QueryOpts
+		want string
+	}{
+		{"sorted descending", memstore.QueryOpts{SortKey: "created_at", SortDesc: true}, "edcba"},
+		{"second page", memstore.QueryOpts{SortKey: "created_at", Limit: 2, Offset: 2}, "cd"},
+		{"offset with no limit", memstore.QueryOpts{SortKey: "created_at", Offset: 3}, "de"},
+		{"kinds excluded", memstore.QueryOpts{SortKey: "created_at", ExcludeKinds: []string{"task", "absent"}, Limit: 3}, "abd"},
+		{"direction alone", memstore.QueryOpts{SortDesc: true, Limit: 2}, "ab"},
+	} {
+		facts, err := c.List(ctx, tc.opts)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var got string
+		for _, f := range facts {
+			got += f.Content
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A daemon that predates sorting ignores the parameters and answers 200 with
+// everything in id order. The client must not hand that back as the page asked
+// for.
+func TestClient_ListRefusesADaemonThatIgnoredTheOrder(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[{"ID":1,"Content":"oldest"}]`))
+	}))
+	defer srv.Close()
+	c := httpclient.New(srv.URL, "")
+	ctx := context.Background()
+
+	for _, opts := range []memstore.QueryOpts{
+		{SortKey: "created_at"},
+		{SortDesc: true},
+		{Offset: 25},
+		{ExcludeKinds: []string{"task"}},
+	} {
+		if _, err := c.List(ctx, opts); err == nil {
+			t.Errorf("List(%+v) against a daemon that sent no sort header: want an error, got none", opts)
+		}
+	}
+	// A plain list asks for nothing such a daemon lacks, and still works.
+	if facts, err := c.List(ctx, memstore.QueryOpts{Subject: "x", Limit: 5}); err != nil || len(facts) != 1 {
+		t.Errorf("plain List against an older daemon: facts=%d err=%v, want 1 and nil", len(facts), err)
+	}
+}
