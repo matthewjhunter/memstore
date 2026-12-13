@@ -13,7 +13,7 @@ The list came back in id order with no way to change it and no way to skip rows,
 
 `sort` names the column (`id`, `created_at`, `subject`, `category`, `kind`, `use_count`, `last_used_at`) and `dir` the direction (`asc`, the default, or `desc`). The id follows as a tie-break in the same direction, so the order is total, and nulls sort last either way. An unknown `sort` or `dir` is a 400 rather than a quiet fall back to the default order.
 
-`size` asks for one page: `size` rows (50 if unreadable, 200 at most) starting `offset` rows in. A paged response is an object, not the bare array: `{"items": [...], "offset": 50, "page_size": 25, "has_prev": true, "has_next": true}`. Whether more rows follow is found by reading one row past the page rather than counting. The same signal is in a `Link` header (RFC 8288) with `rel="prev"` and `rel="next"` targets that keep the request's other parameters, for a caller that would rather follow a link than build one. Unreadable paging values are clamped, not refused.
+`size` asks for one page: `size` rows (50 if unreadable, 200 at most) starting `offset` rows in. A paged response is an object, not the bare array: `{"items": [...], "offset": 50, "page_size": 25, "has_prev": true, "has_next": true}`. Whether more rows follow is found by reading one row past the page rather than counting. The same signal is in a `Link` header (RFC 8288) with `rel="prev"` and `rel="next"` targets that keep the request's other parameters, for a caller that would rather follow a link than build one. The targets are query-only references (`<?offset=50&size=25>`), which a client resolves against the URL it requested: the daemon is served under a path prefix it cannot see, so a target naming a path would lead outside it. Unreadable paging values are clamped, not refused.
 
 The parameter parsing, the envelope and the `Link` header all come from `github.com/infodancer/web/paging`, so they are the same here as on any other API built on that package.
 
@@ -35,7 +35,7 @@ In Go, `Window{Limit, Offset}` and `HistoryPage`, `LinksPage`, `SubsystemsPage` 
 
 ### Added -- the daemon names its version to authenticated callers
 
-Responses to an authenticated caller carry `Server: memstored/<version>`, the module version stamped into the binary at build. A client can use it to tell which daemon it is talking to before relying on something newer than the one it was written against. A 401, the health probe, and a deployment with no authentication configured do not send it.
+Responses to an authenticated caller carry `Server: memstored/<version>`: the release tag or commit the container image was built from, or for a binary built from a checkout the module version the toolchain stamped in. A client can use it to tell which daemon it is talking to before relying on something newer than the one it was written against. A 401, the health probe, and a deployment with no authentication configured do not send it.
 
 ### Added -- the daemon can keep whole session transcripts
 
