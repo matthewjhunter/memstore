@@ -23,6 +23,14 @@ Without `size` the response is the bare array it always was. `limit` keeps its m
 
 In Go, `QueryOpts` gained `SortKey`, `SortDesc`, `Offset` and `ExcludeKinds`, and the client sends them. Paging is by offset, not keyset: a fact added or re-sorted between two page fetches can move a neighbour across the boundary.
 
+### Added -- every list endpoint pages the same way
+
+`GET /v1/history/{subject}`, `GET /v1/facts/{id}/history`, `GET /v1/facts/{id}/links`, `GET /v1/subsystems` and `GET /v1/context/hints` take the same paging parameters as `GET /v1/facts` and answer in the same two shapes: with `size`, one page in the envelope with a `Link` header; without it, the bare array they always returned, which `limit` and `offset` now cap and skip. One helper serves all six, so they cannot drift apart.
+
+The window is applied in the query on every one of them. The supersession chain through a fact used to be walked a row at a time, one round trip per version; it is now found by a single recursive query and the page cut from that. `Position` and `ChainLength` in a history entry still describe the whole chain, so the entry at `offset=10` has `Position` 10. Pending hints gained a tie-break on id, without which two hints with the same score could swap places between calls.
+
+In Go, `Window{Limit, Offset}` and `HistoryPage`, `LinksPage`, `SubsystemsPage` and `PendingHintsPage` sit beside the existing methods, which now return the zero window of their paged form. The ranked search endpoints are unchanged.
+
 ### Added -- the daemon names its version to authenticated callers
 
 Responses to an authenticated caller carry `Server: memstored/<version>`, the module version stamped into the binary at build. A client can use it to tell which daemon it is talking to before relying on something newer than the one it was written against. A 401, the health probe, and a deployment with no authentication configured do not send it.
