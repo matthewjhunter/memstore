@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -399,6 +400,45 @@ type QueryOpts struct {
 	CreatedBefore   *time.Time       // exclude facts created after this time
 	Limit           int              // max results (0 = no limit)
 	IDs             []int64          // fetch only these specific fact IDs (empty = no filter)
+
+	// ExcludeKinds leaves out facts of these kinds. It is a filter like the
+	// others, applied before Offset and Limit, so a caller that hides a kind
+	// still gets full pages.
+	ExcludeKinds []string
+
+	// SortKey names the column to order by, one of ListSortKeys; empty means
+	// "id". SortDesc reverses it. Whatever the key, the id is appended as a
+	// tie-break in the same direction, so the order is total and a page
+	// boundary that falls inside a run of equal values neither repeats nor
+	// skips a row. Null values (a fact never used has no last_used_at) sort
+	// last in both directions.
+	SortKey  string
+	SortDesc bool
+
+	// Offset skips this many rows of the sorted, filtered list. Paging is by
+	// offset rather than keyset: it works unchanged for every sort key, at the
+	// cost that a row inserted or re-sorted between two page fetches can shift
+	// its neighbours across the boundary.
+	Offset int
+}
+
+// listSortKeys is the closed set of columns List can order by. A key is looked
+// up, never interpolated: each backend maps these names to its own ORDER BY
+// text.
+var listSortKeys = []string{"id", "created_at", "subject", "category", "kind", "use_count", "last_used_at"}
+
+// ListSortKeys returns the sort keys QueryOpts.SortKey accepts.
+func ListSortKeys() []string { return slices.Clone(listSortKeys) }
+
+// Window selects a contiguous run of an ordered list: skip Offset rows, then
+// return at most Limit. The zero Window is the whole list. A store applies it
+// in the query, so the rows outside the window are never read.
+//
+// Every method that takes one orders its result totally, which is what makes
+// an offset mean the same thing from one call to the next.
+type Window struct {
+	Limit  int // max rows (0 = no limit)
+	Offset int // rows to skip (0 = from the start); negative is an error
 }
 
 // HistoryEntry wraps a Fact with its position in a supersession chain.
@@ -522,6 +562,10 @@ type Store interface {
 	// the chain containing that fact. If subject is non-empty (and id == 0),
 	// it returns all facts for that subject ordered by creation time.
 	History(ctx context.Context, id int64, subject string) ([]HistoryEntry, error)
+	// HistoryPage is History restricted to a Window. Position and ChainLength
+	// still describe the whole chain, not the window: the entry at Offset has
+	// Position == Offset.
+	HistoryPage(ctx context.Context, id int64, subject string, w Window) ([]HistoryEntry, error)
 
 	// Hybrid search (FTS5 + vector); requires an embedder.
 	Search(ctx context.Context, query string, opts SearchOpts) ([]SearchResult, error)
@@ -535,6 +579,8 @@ type Store interface {
 	// ListSubsystems returns all distinct non-empty subsystem values,
 	// optionally filtered by subject (empty = all subjects).
 	ListSubsystems(ctx context.Context, subject string) ([]string, error)
+	// SubsystemsPage is ListSubsystems restricted to a Window.
+	SubsystemsPage(ctx context.Context, subject string, w Window) ([]string, error)
 
 	// Embedding pipeline
 	NeedingEmbedding(ctx context.Context, limit int) ([]Fact, error)
@@ -566,6 +612,8 @@ type Store interface {
 	// GetLinks returns edges touching factID filtered by direction.
 	// If linkTypes is non-empty, only edges with a matching link_type are returned.
 	GetLinks(ctx context.Context, factID int64, direction LinkDirection, linkTypes ...string) ([]Link, error)
+	// LinksPage is GetLinks restricted to a Window, in id order.
+	LinksPage(ctx context.Context, factID int64, direction LinkDirection, w Window, linkTypes ...string) ([]Link, error)
 	// UpdateLink patches the label and/or metadata of an existing link.
 	// Pass an empty label to leave it unchanged. Metadata keys with nil values are deleted.
 	UpdateLink(ctx context.Context, linkID int64, label string, metadata map[string]any) error

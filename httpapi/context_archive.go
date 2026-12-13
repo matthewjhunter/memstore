@@ -67,8 +67,12 @@ func (h *Handler) handleStoreHint(w http.ResponseWriter, r *http.Request) {
 // handleGetHints returns unconsumed context hints matching ?session_id= or ?cwd= (or both).
 // At least one parameter is required; when both are present, results from either are returned.
 func (h *Handler) handleGetHints(w http.ResponseWriter, r *http.Request) {
+	// With no session store there are no hints. That is an empty list in
+	// whichever shape was asked for, not an error.
 	if h.sessionStore == nil {
-		writeJSON(w, http.StatusOK, []memstore.ContextHint{})
+		serveList(w, r, func(memstore.Window) ([]memstore.ContextHint, error) {
+			return []memstore.ContextHint{}, nil
+		})
 		return
 	}
 	q := r.URL.Query()
@@ -78,15 +82,14 @@ func (h *Handler) handleGetHints(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "session_id or cwd is required")
 		return
 	}
-	hints, err := sessionFromCtx(r.Context(), h.sessionStore).GetPendingHints(r.Context(), sessionID, cwd)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if hints == nil {
-		hints = []memstore.ContextHint{}
-	}
-	writeJSON(w, http.StatusOK, hints)
+	sess := sessionFromCtx(r.Context(), h.sessionStore)
+	serveList(w, r, func(win memstore.Window) ([]memstore.ContextHint, error) {
+		hints, err := sess.PendingHintsPage(r.Context(), sessionID, cwd, win)
+		if hints == nil {
+			hints = []memstore.ContextHint{}
+		}
+		return hints, err
+	})
 }
 
 // Hint counts for handleRenderHints: the default matches what the prompt hook

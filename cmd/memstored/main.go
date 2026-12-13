@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"syscall"
 	"time"
@@ -290,6 +291,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, onListening func(
 	defer sessCtx.Stop()
 
 	handlerOpts := []httpapi.HandlerOpt{
+		httpapi.WithVersion(buildVersion()),
 		httpapi.WithSessionContext(sessCtx),
 		httpapi.WithLogger(logger.With("component", "api")),
 	}
@@ -761,4 +763,16 @@ func loadClientCAs(path string) (*x509.CertPool, error) {
 		return nil, fmt.Errorf("no PEM certificates found in %s", path)
 	}
 	return pool, nil
+}
+
+// buildVersion is the module version the toolchain stamped into this binary:
+// a tag for a build of one, otherwise a pseudo-version naming the commit, with
+// "+dirty" when the tree had uncommitted changes. It is empty for a binary
+// built without that information, and then the daemon announces no version.
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info.Main.Version == "(devel)" {
+		return ""
+	}
+	return info.Main.Version
 }

@@ -280,6 +280,9 @@ type SessionStore interface {
 	// Either may be empty; at least one should be non-empty. Results are ordered by
 	// relevance×desirability descending.
 	GetPendingHints(ctx context.Context, sessionID, cwd string) ([]ContextHint, error)
+	// PendingHintsPage is GetPendingHints restricted to a Window. The order
+	// is best first, with the hint id breaking ties so that it is total.
+	PendingHintsPage(ctx context.Context, sessionID, cwd string, w Window) ([]ContextHint, error)
 	// MarkHintConsumed marks a hint as consumed so it is not re-injected.
 	MarkHintConsumed(ctx context.Context, hintID int64) error
 

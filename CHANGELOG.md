@@ -7,6 +7,36 @@ breaking changes can land in minor releases (and have).
 
 ## [Unreleased]
 
+### Added -- `GET /v1/facts` sorts and pages
+
+The list came back in id order with no way to change it and no way to skip rows, so `limit` meant the oldest N, and a caller that wanted the newest page read the whole list and sorted it.
+
+`sort` names the column (`id`, `created_at`, `subject`, `category`, `kind`, `use_count`, `last_used_at`) and `dir` the direction (`asc`, the default, or `desc`). The id follows as a tie-break in the same direction, so the order is total, and nulls sort last either way. An unknown `sort` or `dir` is a 400 rather than a quiet fall back to the default order.
+
+`size` asks for one page: `size` rows (50 if unreadable, 200 at most) starting `offset` rows in. A paged response is an object, not the bare array: `{"items": [...], "offset": 50, "page_size": 25, "has_prev": true, "has_next": true}`. Whether more rows follow is found by reading one row past the page rather than counting. The same signal is in a `Link` header (RFC 8288) with `rel="prev"` and `rel="next"` targets that keep the request's other parameters, for a caller that would rather follow a link than build one. Unreadable paging values are clamped, not refused.
+
+The parameter parsing, the envelope and the `Link` header all come from `github.com/infodancer/web/paging`, so they are the same here as on any other API built on that package.
+
+Without `size` the response is the bare array it always was. `limit` keeps its meaning there, `offset` now works with it, and `sort`, `dir` and `exclude_kind` apply. `limit` and `size` together are a 400.
+
+`exclude_kind` (repeatable) leaves kinds out before the page is cut, so hiding a kind does not shorten pages.
+
+In Go, `QueryOpts` gained `SortKey`, `SortDesc`, `Offset` and `ExcludeKinds`, and the client sends them. Paging is by offset, not keyset: a fact added or re-sorted between two page fetches can move a neighbour across the boundary.
+
+### Added -- every list endpoint pages the same way
+
+`GET /v1/history/{subject}`, `GET /v1/facts/{id}/history`, `GET /v1/facts/{id}/links`, `GET /v1/subsystems` and `GET /v1/context/hints` take the same paging parameters as `GET /v1/facts` and answer in the same two shapes: with `size`, one page in the envelope with a `Link` header; without it, the bare array they always returned, which `limit` and `offset` now cap and skip. One helper serves all six, so they cannot drift apart.
+
+The window is applied in the query on every one of them. The supersession chain through a fact used to be walked a row at a time, one round trip per version; it is now found by a single recursive query and the page cut from that. `Position` and `ChainLength` in a history entry still describe the whole chain, so the entry at `offset=10` has `Position` 10. Pending hints gained a tie-break on id, without which two hints with the same score could swap places between calls.
+
+Schema version 13 adds an index on `superseded_by`. The walk back along a chain looks facts up by what superseded them, and so does the foreign-key check Postgres runs on every delete; both were a scan of every fact. The migration runs at startup and builds one partial index.
+
+In Go, `Window{Limit, Offset}` and `HistoryPage`, `LinksPage`, `SubsystemsPage` and `PendingHintsPage` sit beside the existing methods, which now return the zero window of their paged form. The ranked search endpoints are unchanged.
+
+### Added -- the daemon names its version to authenticated callers
+
+Responses to an authenticated caller carry `Server: memstored/<version>`, the module version stamped into the binary at build. A client can use it to tell which daemon it is talking to before relying on something newer than the one it was written against. A 401, the health probe, and a deployment with no authentication configured do not send it.
+
 ### Added -- the daemon can keep whole session transcripts
 
 Until now the daemon kept the text of a session's messages and dropped the rest at upload: tool calls, tool results, everything that says what was done as opposed to what was said about it. The only full copy was the client's own file, which the client deletes after about a month.

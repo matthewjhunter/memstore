@@ -143,6 +143,21 @@ func (c *Client) List(ctx context.Context, opts memstore.QueryOpts) ([]memstore.
 	if opts.CreatedBefore != nil {
 		q.Set("created_before", opts.CreatedBefore.UTC().Format(time.RFC3339))
 	}
+	for _, k := range opts.ExcludeKinds {
+		q.Add("exclude_kind", k)
+	}
+	if opts.SortKey != "" {
+		q.Set("sort", opts.SortKey)
+	}
+	if opts.SortDesc {
+		q.Set("dir", "desc")
+	}
+	if opts.Offset < 0 {
+		return nil, fmt.Errorf("httpclient: listing facts: negative offset %d", opts.Offset)
+	}
+	if opts.Offset > 0 {
+		q.Set("offset", strconv.Itoa(opts.Offset))
+	}
 	var facts []memstore.Fact
 	if err := c.get(ctx, "/v1/facts?"+q.Encode(), &facts); err != nil {
 		return nil, err
@@ -204,6 +219,14 @@ func (c *Client) BySubject(ctx context.Context, subject string, onlyActive bool)
 }
 
 func (c *Client) History(ctx context.Context, id int64, subject string) ([]memstore.HistoryEntry, error) {
+	return c.HistoryPage(ctx, id, subject, memstore.Window{})
+}
+
+func (c *Client) HistoryPage(ctx context.Context, id int64, subject string, w memstore.Window) ([]memstore.HistoryEntry, error) {
+	q := url.Values{}
+	if err := setWindow(q, w); err != nil {
+		return nil, err
+	}
 	var entries []memstore.HistoryEntry
 	var path string
 	if id > 0 {
@@ -211,10 +234,33 @@ func (c *Client) History(ctx context.Context, id int64, subject string) ([]memst
 	} else {
 		path = "/v1/history/" + url.PathEscape(subject)
 	}
-	if err := c.get(ctx, path, &entries); err != nil {
+	if err := c.get(ctx, withQuery(path, q), &entries); err != nil {
 		return nil, err
 	}
 	return entries, nil
+}
+
+// setWindow writes a Window as the limit and offset parameters every list
+// endpoint reads. A zero field is left out, and its absence means the same.
+func setWindow(q url.Values, w memstore.Window) error {
+	if w.Offset < 0 {
+		return fmt.Errorf("httpclient: negative offset %d", w.Offset)
+	}
+	if w.Limit > 0 {
+		q.Set("limit", strconv.Itoa(w.Limit))
+	}
+	if w.Offset > 0 {
+		q.Set("offset", strconv.Itoa(w.Offset))
+	}
+	return nil
+}
+
+// withQuery appends q to path, or returns path alone when q is empty.
+func withQuery(path string, q url.Values) string {
+	if len(q) == 0 {
+		return path
+	}
+	return path + "?" + q.Encode()
 }
 
 func (c *Client) Search(ctx context.Context, query string, opts memstore.SearchOpts) ([]memstore.SearchResult, error) {
@@ -289,12 +335,19 @@ func (c *Client) WhoAmI(ctx context.Context) (memstore.WhoAmIResponse, error) {
 }
 
 func (c *Client) ListSubsystems(ctx context.Context, subject string) ([]string, error) {
-	q := ""
+	return c.SubsystemsPage(ctx, subject, memstore.Window{})
+}
+
+func (c *Client) SubsystemsPage(ctx context.Context, subject string, w memstore.Window) ([]string, error) {
+	q := url.Values{}
 	if subject != "" {
-		q = "?subject=" + url.QueryEscape(subject)
+		q.Set("subject", subject)
+	}
+	if err := setWindow(q, w); err != nil {
+		return nil, err
 	}
 	var subs []string
-	if err := c.get(ctx, "/v1/subsystems"+q, &subs); err != nil {
+	if err := c.get(ctx, withQuery("/v1/subsystems", q), &subs); err != nil {
 		return nil, err
 	}
 	return subs, nil
@@ -358,7 +411,14 @@ func (c *Client) GetLink(ctx context.Context, linkID int64) (*memstore.Link, err
 }
 
 func (c *Client) GetLinks(ctx context.Context, factID int64, direction memstore.LinkDirection, linkTypes ...string) ([]memstore.Link, error) {
+	return c.LinksPage(ctx, factID, direction, memstore.Window{}, linkTypes...)
+}
+
+func (c *Client) LinksPage(ctx context.Context, factID int64, direction memstore.LinkDirection, w memstore.Window, linkTypes ...string) ([]memstore.Link, error) {
 	q := url.Values{}
+	if err := setWindow(q, w); err != nil {
+		return nil, err
+	}
 	switch direction {
 	case memstore.LinkOutbound:
 		q.Set("direction", "outbound")
@@ -389,8 +449,15 @@ func (c *Client) DeleteLink(ctx context.Context, linkID int64) error {
 // GetPendingHints returns unconsumed context hints matching sessionID or cwd (OR semantics).
 // Either may be empty; pass both for maximum coverage.
 func (c *Client) GetPendingHints(ctx context.Context, sessionID, cwd string) ([]memstore.ContextHint, error) {
+	return c.PendingHintsPage(ctx, sessionID, cwd, memstore.Window{})
+}
+
+func (c *Client) PendingHintsPage(ctx context.Context, sessionID, cwd string, w memstore.Window) ([]memstore.ContextHint, error) {
 	var hints []memstore.ContextHint
 	q := url.Values{}
+	if err := setWindow(q, w); err != nil {
+		return nil, err
+	}
 	if sessionID != "" {
 		q.Set("session_id", sessionID)
 	}

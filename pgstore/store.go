@@ -21,7 +21,7 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 )
 
-const schemaVersion = 12
+const schemaVersion = 13
 
 // factColumns is the canonical SELECT list for fact queries.
 // searchFTS has its own column list because it joins and adds ts_rank.
@@ -608,6 +608,11 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 	}
 	if version < 12 {
 		if err := s.migrateV12(ctx); err != nil {
+			return err
+		}
+	}
+	if version < 13 {
+		if err := s.migrateV13(ctx); err != nil {
 			return err
 		}
 	}
@@ -1546,7 +1551,8 @@ func (s *PostgresStore) Get(ctx context.Context, id int64) (*memstore.Fact, erro
 	return f, nil
 }
 
-// List returns facts matching the given filters, ordered by ID.
+// List returns facts matching the given filters, ordered by ID unless
+// opts.SortKey says otherwise.
 func (s *PostgresStore) List(ctx context.Context, opts memstore.QueryOpts) ([]memstore.Fact, error) {
 	var b queryBuilder
 	b.write(`SELECT ` + factColumns + ` FROM memstore_facts WHERE 1=1` + s.readableSQL(""))
@@ -1576,11 +1582,25 @@ func (s *PostgresStore) List(ctx context.Context, opts memstore.QueryOpts) ([]me
 		return nil, err
 	}
 	appendTemporalFilters(&b, "", opts.CreatedAfter, opts.CreatedBefore)
+	if len(opts.ExcludeKinds) > 0 {
+		b.write(` AND kind <> ALL(`, opts.ExcludeKinds)
+		b.q += `::text[])`
+	}
 
-	b.q += ` ORDER BY id`
+	orderBy, err := listOrderBy(opts.SortKey, opts.SortDesc)
+	if err != nil {
+		return nil, err
+	}
+	b.q += orderBy
 
 	if opts.Limit > 0 {
 		b.write(` LIMIT `, opts.Limit)
+	}
+	if opts.Offset < 0 {
+		return nil, fmt.Errorf("pgstore: listing facts: negative offset %d", opts.Offset)
+	}
+	if opts.Offset > 0 {
+		b.write(` OFFSET `, opts.Offset)
 	}
 
 	rows, err := s.pool.Query(ctx, b.q, b.args...)
@@ -1590,6 +1610,43 @@ func (s *PostgresStore) List(ctx context.Context, opts memstore.QueryOpts) ([]me
 	defer rows.Close()
 
 	return scanFacts(rows)
+}
+
+// listSortColumns maps each key of memstore.ListSortKeys to the column it
+// orders by. The key a caller sends selects an entry and is never written into
+// the query, so an unknown or hostile key cannot reach the SQL.
+// TestListSortColumnsCoverEveryKey pins that the two lists agree.
+var listSortColumns = map[string]string{
+	"id":           "id",
+	"created_at":   "created_at",
+	"subject":      "subject",
+	"category":     "category",
+	"kind":         "kind",
+	"use_count":    "use_count",
+	"last_used_at": "last_used_at",
+}
+
+// listOrderBy builds List's ORDER BY clause. The id follows every other key as
+// a tie-break in the same direction, which makes the order total: without it
+// rows sharing a value come back in whatever order the plan produces, and
+// offset paging over them can repeat one row and drop another. NULLS LAST is
+// spelled out because Postgres otherwise puts nulls first when descending.
+func listOrderBy(key string, desc bool) (string, error) {
+	if key == "" {
+		key = "id"
+	}
+	col, ok := listSortColumns[key]
+	if !ok {
+		return "", fmt.Errorf("pgstore: listing facts: unknown sort key %q", key)
+	}
+	dir := "ASC"
+	if desc {
+		dir = "DESC"
+	}
+	if col == "id" {
+		return ` ORDER BY id ` + dir, nil
+	}
+	return ` ORDER BY ` + col + ` ` + dir + ` NULLS LAST, id ` + dir, nil
 }
 
 // BySubject returns facts for a given subject.
@@ -1966,95 +2023,182 @@ func (s *PostgresStore) EmbedFacts(ctx context.Context, batchSize int) (int, err
 
 // History returns the supersession chain for a fact.
 func (s *PostgresStore) History(ctx context.Context, id int64, subject string) ([]memstore.HistoryEntry, error) {
+	return s.HistoryPage(ctx, id, subject, memstore.Window{})
+}
+
+// HistoryPage is History restricted to a window, applied in the query.
+func (s *PostgresStore) HistoryPage(ctx context.Context, id int64, subject string, w memstore.Window) ([]memstore.HistoryEntry, error) {
+	if w.Offset < 0 {
+		return nil, fmt.Errorf("pgstore: history: negative offset %d", w.Offset)
+	}
 	if id > 0 {
-		return s.historyByID(ctx, id)
+		return s.historyByID(ctx, id, w)
 	}
 	if subject != "" {
-		return s.historyBySubject(ctx, subject)
+		return s.historyBySubject(ctx, subject, w)
 	}
 	return nil, fmt.Errorf("pgstore: History requires either id or subject")
 }
 
-func (s *PostgresStore) historyByID(ctx context.Context, id int64) ([]memstore.HistoryEntry, error) {
-	anchorQ, anchorArgs := s.userPredicate(
-		`SELECT `+factColumns+` FROM memstore_facts WHERE id = $1 AND namespace = $2`+s.readableSQL(""),
-		[]any{id, s.namespace})
-	row := s.pool.QueryRow(ctx, anchorQ, anchorArgs...)
-	anchor, err := scanFact(row)
+// appendWindow writes a Window's LIMIT and OFFSET. The caller has already
+// refused a negative offset and written a total ORDER BY.
+func appendWindow(b *queryBuilder, w memstore.Window) {
+	if w.Limit > 0 {
+		b.write(` LIMIT `, w.Limit)
+	}
+	if w.Offset > 0 {
+		b.write(` OFFSET `, w.Offset)
+	}
+}
+
+// chainScope is the filter every fact on a supersession chain must pass, for
+// the table alias given: this store's namespace, the read filters, and for a
+// user-scoped store the owner. A row that fails it ends the walk there, so a
+// superseded_by forged to point into another user's chain behaves like a
+// dangling pointer. b's first argument is the anchor id and its second the
+// namespace.
+func (s *PostgresStore) chainScope(b *queryBuilder, alias string) string {
+	out := ` AND ` + alias + `.namespace = $2` + s.readableSQL(alias+".")
+	if s.userID != 0 {
+		// The user id is bound once and reused by position.
+		if len(b.args) < 3 {
+			b.args = append(b.args, s.userID)
+		}
+		out += ` AND ` + alias + `.user_id = $3`
+	}
+	return out
+}
+
+// historyByID returns the supersession chain through one fact, oldest first.
+//
+// The chain is found in one statement. "back" walks from the anchor to the
+// versions it replaced, one predecessor a step; "fwd" follows superseded_by to
+// the versions that replaced it. Each walk carries the ids it has visited and
+// stops on a repeat, so corrupt data holding a cycle terminates. The two are
+// numbered into one sequence and the window cut from that, so a long chain
+// costs the rows of one page plus the ids of the walk, not a round trip a
+// version.
+func (s *PostgresStore) historyByID(ctx context.Context, id int64, w memstore.Window) ([]memstore.HistoryEntry, error) {
+	var b queryBuilder
+	b.args = []any{id, s.namespace}
+	anchor, pred, succ := s.chainScope(&b, "a"), s.chainScope(&b, "p"), s.chainScope(&b, "n")
+	b.q = `
+WITH RECURSIVE back AS (
+	SELECT a.id, 0 AS depth, ARRAY[a.id] AS seen
+	FROM memstore_facts a
+	WHERE a.id = $1` + anchor + `
+	UNION ALL
+	SELECT prev.id, back.depth + 1, back.seen || prev.id
+	FROM back
+	CROSS JOIN LATERAL (
+		-- One predecessor a step. Two facts superseded by the same one is a
+		-- merge; the lower id is followed so the answer does not depend on
+		-- the plan.
+		SELECT p.id FROM memstore_facts p
+		WHERE p.superseded_by = back.id` + pred + `
+		ORDER BY p.id LIMIT 1
+	) prev
+	WHERE prev.id <> ALL(back.seen)
+), fwd AS (
+	SELECT a.id, a.superseded_by, 0 AS depth, ARRAY[a.id] AS seen
+	FROM memstore_facts a
+	WHERE a.id = $1` + anchor + `
+	UNION ALL
+	SELECT n.id, n.superseded_by, fwd.depth + 1, fwd.seen || n.id
+	FROM fwd
+	JOIN memstore_facts n ON n.id = fwd.superseded_by` + succ + `
+	WHERE n.id <> ALL(fwd.seen)
+), chain AS (
+	SELECT id, -depth AS ord FROM back
+	UNION ALL
+	-- A cycle brings the forward walk round to facts the backward walk
+	-- already holds. Each fact is listed once.
+	SELECT id, depth FROM fwd WHERE depth > 0 AND id NOT IN (SELECT id FROM back)
+), numbered AS (
+	SELECT id, row_number() OVER (ORDER BY ord) - 1 AS position, count(*) OVER () AS chain_length
+	FROM chain
+)
+SELECT id, position, chain_length FROM numbered ORDER BY position`
+	appendWindow(&b, w)
+
+	rows, err := s.pool.Query(ctx, b.q, b.args...)
 	if err != nil {
-		// Only a missing anchor is the caller's mistake; a scan or query failure
-		// on the same statement is still the store's (#172).
-		if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("pgstore: history of fact %d: %w", id, err)
+	}
+	type slot struct {
+		id               int64
+		position, length int
+	}
+	slots, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (slot, error) {
+		var sl slot
+		err := row.Scan(&sl.id, &sl.position, &sl.length)
+		return sl, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: history of fact %d: %w", id, err)
+	}
+	if len(slots) == 0 {
+		// Either the window lies past the end of the chain or there is no
+		// chain because there is no such fact. Only the second is the
+		// caller's mistake, and an empty page must not hide it.
+		f, err := s.Get(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if f == nil {
 			return nil, fmt.Errorf("pgstore: fact %d %w", id, memstore.ErrNotFound)
 		}
-		return nil, fmt.Errorf("pgstore: reading fact %d: %w", id, err)
+		return []memstore.HistoryEntry{}, nil
 	}
 
-	// Walk backward.
-	visited := map[int64]bool{anchor.ID: true}
-	var backward []memstore.Fact
-	current := anchor.ID
-	for {
-		// The user predicate makes a forged superseded_by pointing into
-		// another user's chain terminate like a dangling pointer.
-		backQ, backArgs := s.userPredicate(
-			`SELECT `+factColumns+` FROM memstore_facts WHERE superseded_by = $1 AND namespace = $2`+s.readableSQL(""),
-			[]any{current, s.namespace})
-		row := s.pool.QueryRow(ctx, backQ, backArgs...)
-		pred, err := scanFact(row)
-		if err != nil {
-			break
+	ids := make([]int64, len(slots))
+	for i, sl := range slots {
+		ids[i] = sl.id
+	}
+	var fb queryBuilder
+	fb.write(`SELECT `+factColumns+` FROM memstore_facts WHERE id = ANY(`, ids)
+	fb.q += `::bigint[])`
+	fb.write(` AND namespace = `, s.namespace)
+	fb.q += s.readableSQL("")
+	s.appendUserFilter(&fb, "user_id")
+	frows, err := s.pool.Query(ctx, fb.q, fb.args...)
+	if err != nil {
+		return nil, fmt.Errorf("pgstore: history of fact %d: %w", id, err)
+	}
+	defer frows.Close()
+	facts, err := scanFacts(frows)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[int64]memstore.Fact, len(facts))
+	for _, f := range facts {
+		byID[f.ID] = f
+	}
+	entries := make([]memstore.HistoryEntry, 0, len(slots))
+	for _, sl := range slots {
+		// A fact deleted between the two statements is left out rather than
+		// returned as a zero value.
+		if f, ok := byID[sl.id]; ok {
+			entries = append(entries, memstore.HistoryEntry{Fact: f, Position: sl.position, ChainLength: sl.length})
 		}
-		if visited[pred.ID] {
-			break // cycle detected
-		}
-		visited[pred.ID] = true
-		backward = append(backward, *pred)
-		current = pred.ID
-	}
-
-	chain := make([]memstore.Fact, 0, len(backward)+1)
-	for i := len(backward) - 1; i >= 0; i-- {
-		chain = append(chain, backward[i])
-	}
-	chain = append(chain, *anchor)
-
-	// Walk forward.
-	if anchor.SupersededBy != nil {
-		next := *anchor.SupersededBy
-		// Walk until the chain ends or repeats.
-		for !visited[next] {
-			fwdQ, fwdArgs := s.userPredicate(
-				`SELECT `+factColumns+` FROM memstore_facts WHERE id = $1 AND namespace = $2`+s.readableSQL(""),
-				[]any{next, s.namespace})
-			row := s.pool.QueryRow(ctx, fwdQ, fwdArgs...)
-			succ, err := scanFact(row)
-			if err != nil {
-				break
-			}
-			visited[succ.ID] = true
-			chain = append(chain, *succ)
-			if succ.SupersededBy == nil {
-				break
-			}
-			next = *succ.SupersededBy
-		}
-	}
-
-	entries := make([]memstore.HistoryEntry, len(chain))
-	for i, f := range chain {
-		entries[i] = memstore.HistoryEntry{Fact: f, Position: i, ChainLength: len(chain)}
 	}
 	return entries, nil
 }
 
-func (s *PostgresStore) historyBySubject(ctx context.Context, subject string) ([]memstore.HistoryEntry, error) {
+func (s *PostgresStore) historyBySubject(ctx context.Context, subject string, w memstore.Window) ([]memstore.HistoryEntry, error) {
 	subject = memstore.NormalizeStoredSubject(subject)
-	q, args := s.userPredicate(
-		`SELECT `+factColumns+` FROM memstore_facts WHERE subject = $1 AND namespace = $2`+s.readableSQL(""),
-		[]any{subject, s.namespace})
-	q += ` ORDER BY created_at, id`
-	rows, err := s.pool.Query(ctx, q, args...)
+	// The FROM and WHERE are built once and shared by the page query and the
+	// count below, so the two cannot come to disagree about which rows exist.
+	var from queryBuilder
+	from.write(` FROM memstore_facts WHERE subject = `, subject)
+	from.write(` AND namespace = `, s.namespace)
+	from.q += s.readableSQL("")
+	s.appendUserFilter(&from, "user_id")
+
+	b := queryBuilder{q: `SELECT ` + factColumns + from.q + ` ORDER BY created_at, id`, args: append([]any(nil), from.args...)}
+	appendWindow(&b, w)
+
+	rows, err := s.pool.Query(ctx, b.q, b.args...)
 	if err != nil {
 		return nil, fmt.Errorf("pgstore: history by subject: %w", err)
 	}
@@ -2065,15 +2209,32 @@ func (s *PostgresStore) historyBySubject(ctx context.Context, subject string) ([
 		return nil, err
 	}
 
+	// ChainLength is the length of the whole list. Without a window that is
+	// the number of rows just read; with one it has to be counted.
+	total := len(facts)
+	if w.Limit > 0 || w.Offset > 0 {
+		if err := s.pool.QueryRow(ctx, `SELECT count(*)`+from.q, from.args...).Scan(&total); err != nil {
+			return nil, fmt.Errorf("pgstore: history by subject: counting: %w", err)
+		}
+	}
+
 	entries := make([]memstore.HistoryEntry, len(facts))
 	for i, f := range facts {
-		entries[i] = memstore.HistoryEntry{Fact: f, Position: i, ChainLength: len(facts)}
+		entries[i] = memstore.HistoryEntry{Fact: f, Position: w.Offset + i, ChainLength: total}
 	}
 	return entries, nil
 }
 
 // ListSubsystems returns all distinct non-empty subsystem values.
 func (s *PostgresStore) ListSubsystems(ctx context.Context, subject string) ([]string, error) {
+	return s.SubsystemsPage(ctx, subject, memstore.Window{})
+}
+
+// SubsystemsPage is ListSubsystems restricted to a window, in name order.
+func (s *PostgresStore) SubsystemsPage(ctx context.Context, subject string, w memstore.Window) ([]string, error) {
+	if w.Offset < 0 {
+		return nil, fmt.Errorf("pgstore: listing subsystems: negative offset %d", w.Offset)
+	}
 	subject = memstore.NormalizeStoredSubject(subject)
 	var b queryBuilder
 	b.write(`SELECT DISTINCT subsystem FROM memstore_facts WHERE namespace = `, s.namespace)
@@ -2084,6 +2245,7 @@ func (s *PostgresStore) ListSubsystems(ctx context.Context, subject string) ([]s
 		b.write(` AND subject = `, subject)
 	}
 	b.q += ` ORDER BY subsystem`
+	appendWindow(&b, w)
 
 	rows, err := s.pool.Query(ctx, b.q, b.args...)
 	if err != nil {
@@ -2286,6 +2448,14 @@ func (s *PostgresStore) GetLink(ctx context.Context, linkID int64) (*memstore.Li
 
 // GetLinks returns edges touching factID filtered by direction.
 func (s *PostgresStore) GetLinks(ctx context.Context, factID int64, direction memstore.LinkDirection, linkTypes ...string) ([]memstore.Link, error) {
+	return s.LinksPage(ctx, factID, direction, memstore.Window{}, linkTypes...)
+}
+
+// LinksPage is GetLinks restricted to a window, in id order.
+func (s *PostgresStore) LinksPage(ctx context.Context, factID int64, direction memstore.LinkDirection, w memstore.Window, linkTypes ...string) ([]memstore.Link, error) {
+	if w.Offset < 0 {
+		return nil, fmt.Errorf("pgstore: getting links for fact %d: negative offset %d", factID, w.Offset)
+	}
 	var b queryBuilder
 
 	switch direction {
@@ -2314,6 +2484,7 @@ func (s *PostgresStore) GetLinks(ctx context.Context, factID int64, direction me
 	}
 
 	b.q += ` ORDER BY id`
+	appendWindow(&b, w)
 
 	rows, err := s.pool.Query(ctx, b.q, b.args...)
 	if err != nil {

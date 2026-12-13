@@ -14,11 +14,13 @@ import (
 	"github.com/matthewjhunter/memstore/internal/rawstore"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/infodancer/smoke"
+	"github.com/infodancer/web/paging"
 	"github.com/matthewjhunter/go-embedding"
 	"github.com/matthewjhunter/memstore"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -84,7 +86,8 @@ type Handler struct {
 	rerankDocBytes     int // search per-doc truncation budget; 0 = built-in default
 	recallDocBytes     int // recall per-doc truncation budget; 0 = built-in default
 
-	maxBodyBytes int64 // cap applied to every request body; default 64 MB
+	maxBodyBytes int64  // cap applied to every request body; default 64 MB
+	version      string // announced to authenticated callers in the Server header; empty announces nothing
 
 	hintMinSimilarity float64 // cosine a hint must reach against the prompt to be shown
 
@@ -193,6 +196,14 @@ func WithMaxBodyBytes(n int64) HandlerOpt {
 	return func(h *Handler) { h.maxBodyBytes = n }
 }
 
+// WithVersion sets the version the daemon announces in the Server header of
+// responses to authenticated callers, as "memstored/<version>". A client uses
+// it to tell which daemon it is talking to. Empty, the default, announces
+// nothing.
+func WithVersion(v string) HandlerOpt {
+	return func(h *Handler) { h.version = v }
+}
+
 // New creates an API handler backed by the given store.
 // If apiKey is non-empty, requests must include Authorization: Bearer <key>.
 func New(store memstore.Store, embedder embedding.Embedder, apiKey string, opts ...HandlerOpt) *Handler {
@@ -258,6 +269,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r = r.WithContext(WithIdentity(r.Context(), Identity{Name: "legacy", Source: "legacy"}))
+	}
+
+	// Past this point the caller is authenticated, if the deployment
+	// authenticates at all. Only then is the version announced: the 401s above
+	// and the health probe say nothing about what is running.
+	if _, ok := IdentityFromContext(r.Context()); ok && h.version != "" {
+		w.Header().Set("Server", "memstored/"+h.version)
 	}
 
 	// Resolve per-request scoped store and session store at the auth boundary,
@@ -552,9 +570,19 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		Subsystem:  q.Get("subsystem"),
 		OnlyActive: q.Get("active") != "false",
 	}
-	if v := q.Get("limit"); v != "" {
-		n, _ := strconv.Atoi(v)
-		opts.Limit = n
+	sort, err := paging.ParseSort(r, paging.Sort{Key: "id"}, memstore.ListSortKeys()...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `invalid sort or dir: sort is one of `+
+			strings.Join(memstore.ListSortKeys(), ", ")+`; dir is "asc" or "desc"`)
+		return
+	}
+	opts.SortKey, opts.SortDesc = sort.Key, sort.Desc
+	if kinds, ok := q["exclude_kind"]; ok {
+		if slices.Contains(kinds, "") {
+			writeError(w, http.StatusBadRequest, "invalid exclude_kind: empty value")
+			return
+		}
+		opts.ExcludeKinds = kinds
 	}
 	if v := q.Get("metadata_filters"); v != "" {
 		if err := json.Unmarshal([]byte(v), &opts.MetadataFilters); err != nil {
@@ -589,12 +617,12 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		opts.CreatedBefore = &t
 	}
 
-	facts, err := storeFromCtx(r.Context(), h.store).List(r.Context(), opts)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, facts)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.Fact, error) {
+		o := opts
+		o.Limit, o.Offset = win.Limit, win.Offset
+		return store.List(r.Context(), o)
+	})
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
@@ -714,12 +742,10 @@ func (h *Handler) handleHistoryByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	entries, err := storeFromCtx(r.Context(), h.store).History(r.Context(), id, "")
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, entries)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.HistoryEntry, error) {
+		return store.HistoryPage(r.Context(), id, "", win)
+	})
 }
 
 func (h *Handler) handleHistoryBySubject(w http.ResponseWriter, r *http.Request) {
@@ -728,12 +754,10 @@ func (h *Handler) handleHistoryBySubject(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "subject is required")
 		return
 	}
-	entries, err := storeFromCtx(r.Context(), h.store).History(r.Context(), 0, subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, entries)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.HistoryEntry, error) {
+		return store.HistoryPage(r.Context(), 0, subject, win)
+	})
 }
 
 // --- Search ---
@@ -860,12 +884,10 @@ func (s *searchRequest) opts() memstore.SearchOpts {
 
 func (h *Handler) handleListSubsystems(w http.ResponseWriter, r *http.Request) {
 	subject := r.URL.Query().Get("subject")
-	subs, err := storeFromCtx(r.Context(), h.store).ListSubsystems(r.Context(), subject)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, subs)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]string, error) {
+		return store.SubsystemsPage(r.Context(), subject, win)
+	})
 }
 
 // --- Links ---
@@ -928,12 +950,10 @@ func (h *Handler) handleGetLinks(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("types"); v != "" {
 		linkTypes = strings.Split(v, ",")
 	}
-	links, err := storeFromCtx(r.Context(), h.store).GetLinks(r.Context(), factID, dir, linkTypes...)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, links)
+	store := storeFromCtx(r.Context(), h.store)
+	serveList(w, r, func(win memstore.Window) ([]memstore.Link, error) {
+		return store.LinksPage(r.Context(), factID, dir, win, linkTypes...)
+	})
 }
 
 func (h *Handler) handleUpdateLink(w http.ResponseWriter, r *http.Request) {

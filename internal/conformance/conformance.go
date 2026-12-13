@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/matthewjhunter/memstore"
 )
@@ -95,6 +97,12 @@ func Run(t *testing.T, opts Options) {
 	})
 	t.Run("NumericMetadataComparisonDivergence", func(t *testing.T) {
 		testNumericMetadataComparisonDivergence(t, opts.NewStore(t))
+	})
+	t.Run("ListSortAndPaging", func(t *testing.T) {
+		testListSortAndPaging(t, opts.NewStore(t))
+	})
+	t.Run("WindowedLists", func(t *testing.T) {
+		testWindowedLists(t, opts.NewStore(t))
 	})
 	t.Run("UpdateMetadataMergeSemantics", func(t *testing.T) {
 		testUpdateMetadataMergeSemantics(t, opts.NewStore(t))
@@ -733,6 +741,267 @@ func testNumericMetadataComparisonDivergence(t *testing.T, s memstore.Store) {
 	}
 	if gotNonNumeric {
 		t.Error("chapter <= 3 IncludeNull: non-numeric chapter should not match even with IncludeNull")
+	}
+}
+
+// testListSortAndPaging pins the List ordering contract: any key from
+// ListSortKeys sorts in either direction with the id breaking ties in the same
+// direction, so the order is total and an offset walk visits every row exactly
+// once even when a page boundary falls inside a tie; and the filters, including
+// ExcludeKinds, narrow the set before offset and limit apply, so a page is
+// short only when the list has run out.
+func testListSortAndPaging(t *testing.T, s memstore.Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	tie := base.Add(3 * time.Second)
+	// Inserted so that id order and creation order disagree: "g" gets the
+	// highest id and the oldest timestamp. An implementation that orders by id
+	// whatever it is asked fails on it.
+	fixtures := []struct {
+		content, subject, kind string
+		at                     time.Time
+	}{
+		{"a", "paging", "", base.Add(1 * time.Second)},
+		{"b", "paging", "task", base.Add(2 * time.Second)},
+		{"c", "paging", "", tie},
+		{"d", "paging", "", tie},
+		{"e", "other", "", base.Add(4 * time.Second)},
+		{"g", "paging", "", base},
+	}
+	for _, f := range fixtures {
+		if _, err := s.Insert(ctx, memstore.Fact{
+			Content: f.content, Subject: f.subject, Category: "test", Kind: f.kind, CreatedAt: f.at,
+		}); err != nil {
+			t.Fatalf("inserting %q: %v", f.content, err)
+		}
+	}
+
+	list := func(opts memstore.QueryOpts) string {
+		t.Helper()
+		facts, err := s.List(ctx, opts)
+		if err != nil {
+			t.Fatalf("List(%+v): %v", opts, err)
+		}
+		var b strings.Builder
+		for _, f := range facts {
+			b.WriteString(f.Content)
+		}
+		return b.String()
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts memstore.QueryOpts
+		want string
+	}{
+		{"default order is id ascending", memstore.QueryOpts{}, "abcdeg"},
+		{"created_at descending, tie broken by id descending", memstore.QueryOpts{SortKey: "created_at", SortDesc: true}, "edcbag"},
+		{"created_at ascending, tie broken by id ascending", memstore.QueryOpts{SortKey: "created_at"}, "gabcde"},
+		{"id descending", memstore.QueryOpts{SortKey: "id", SortDesc: true}, "gedcba"},
+		{"subject ascending", memstore.QueryOpts{SortKey: "subject"}, "eabcdg"},
+		{"subject descending", memstore.QueryOpts{SortKey: "subject", SortDesc: true}, "gdcbae"},
+		{"limit takes from the top of the sorted list", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Limit: 3}, "edc"},
+		{"offset without a sort pages the default order", memstore.QueryOpts{Offset: 2, Limit: 2}, "cd"},
+		{"offset without a limit returns the rest", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Offset: 4}, "ag"},
+		{"offset past the end is empty, not an error", memstore.QueryOpts{Offset: 50, Limit: 2}, ""},
+		{"an excluded kind does not shorten a page", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, ExcludeKinds: []string{"task"}, Limit: 4}, "edca"},
+		{"exclusions combine with a subject filter", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Subject: "paging", ExcludeKinds: []string{"task", "absent"}}, "dcag"},
+		{"exclusions work in the default order", memstore.QueryOpts{ExcludeKinds: []string{"task"}}, "acdeg"},
+		{"kind filter with a sort", memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Kind: "task"}, "b"},
+	} {
+		if got := list(tc.opts); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// Walk the whole list two rows at a time. The first boundary falls between
+	// "d" and "c", which share a timestamp.
+	var walked string
+	for offset := 0; offset <= len(fixtures); offset += 2 {
+		walked += list(memstore.QueryOpts{SortKey: "created_at", SortDesc: true, Limit: 2, Offset: offset})
+	}
+	if walked != "edcbag" {
+		t.Errorf("offset walk = %q, want %q", walked, "edcbag")
+	}
+
+	// Every advertised key is accepted in both directions and loses no rows,
+	// which a nullable column sorted without care would.
+	for _, key := range memstore.ListSortKeys() {
+		for _, desc := range []bool{false, true} {
+			if got := list(memstore.QueryOpts{SortKey: key, SortDesc: desc}); len(got) != len(fixtures) {
+				t.Errorf("sort %q desc=%v returned %d rows, want %d", key, desc, len(got), len(fixtures))
+			}
+		}
+	}
+
+	if _, err := s.List(ctx, memstore.QueryOpts{SortKey: "content; DROP TABLE memstore_facts"}); err == nil {
+		t.Error("List with an unknown sort key: want an error, got none")
+	}
+	if _, err := s.List(ctx, memstore.QueryOpts{Offset: -1}); err == nil {
+		t.Error("List with a negative offset: want an error, got none")
+	}
+}
+
+// testWindowedLists pins the Window contract on the list methods that take
+// one: the zero Window is the whole list, a Window returns exactly the rows the
+// whole list has at those positions, an offset past the end is an empty result
+// and not an error, and a negative offset is refused.
+func testWindowedLists(t *testing.T, s memstore.Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	insert := func(content, subject, subsystem string) int64 {
+		t.Helper()
+		id, err := s.Insert(ctx, memstore.Fact{Content: content, Subject: subject, Category: "test", Subsystem: subsystem})
+		if err != nil {
+			t.Fatalf("inserting %q: %v", content, err)
+		}
+		return id
+	}
+
+	// A chain of four versions, v1 <- v2 <- v3 <- v4, plus a bystander under
+	// the same subject that belongs to no chain.
+	var chain []int64
+	for i := 1; i <= 4; i++ {
+		chain = append(chain, insert(fmt.Sprintf("v%d", i), "windowed", ""))
+		if i > 1 {
+			if err := s.Supersede(ctx, chain[i-2], chain[i-1]); err != nil {
+				t.Fatalf("Supersede v%d -> v%d: %v", i-1, i, err)
+			}
+		}
+	}
+	insert("bystander", "windowed", "")
+
+	historyString := func(entries []memstore.HistoryEntry) string {
+		var b strings.Builder
+		for _, e := range entries {
+			fmt.Fprintf(&b, "%s@%d/%d ", e.Fact.Content, e.Position, e.ChainLength)
+		}
+		return strings.TrimSpace(b.String())
+	}
+	history := func(id int64, subject string, w memstore.Window) string {
+		t.Helper()
+		entries, err := s.HistoryPage(ctx, id, subject, w)
+		if err != nil {
+			t.Fatalf("HistoryPage(%d, %q, %+v): %v", id, subject, w, err)
+		}
+		return historyString(entries)
+	}
+
+	// The chain, asked for from each of its members: the window is over the
+	// chain, oldest first, wherever the walk started.
+	for _, id := range chain {
+		if got, want := history(id, "", memstore.Window{}), "v1@0/4 v2@1/4 v3@2/4 v4@3/4"; got != want {
+			t.Errorf("chain from %d, whole = %q, want %q", id, got, want)
+		}
+		if got, want := history(id, "", memstore.Window{Limit: 2, Offset: 1}), "v2@1/4 v3@2/4"; got != want {
+			t.Errorf("chain from %d, window 2@1 = %q, want %q", id, got, want)
+		}
+	}
+	if got, want := history(chain[0], "", memstore.Window{Offset: 3}), "v4@3/4"; got != want {
+		t.Errorf("chain, offset 3 = %q, want %q", got, want)
+	}
+	if got := history(chain[0], "", memstore.Window{Limit: 2, Offset: 9}); got != "" {
+		t.Errorf("chain, offset past the end = %q, want empty", got)
+	}
+	// A fact that does not exist is not found, whatever the window says: an
+	// empty page must not stand in for a missing fact.
+	if _, err := s.HistoryPage(ctx, 1<<40, "", memstore.Window{Limit: 2, Offset: 9}); !errors.Is(err, memstore.ErrNotFound) {
+		t.Errorf("HistoryPage of a missing fact: err = %v, want ErrNotFound", err)
+	}
+
+	whole, err := s.History(ctx, chain[2], "")
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if got, want := historyString(whole), "v1@0/4 v2@1/4 v3@2/4 v4@3/4"; got != want {
+		t.Errorf("History = %q, want %q", got, want)
+	}
+
+	// By subject: every fact under it in creation order.
+	if got, want := history(0, "windowed", memstore.Window{}), "v1@0/5 v2@1/5 v3@2/5 v4@3/5 bystander@4/5"; got != want {
+		t.Errorf("subject, whole = %q, want %q", got, want)
+	}
+	if got, want := history(0, "windowed", memstore.Window{Limit: 2, Offset: 3}), "v4@3/5 bystander@4/5"; got != want {
+		t.Errorf("subject, window 2@3 = %q, want %q", got, want)
+	}
+	if got := history(0, "windowed", memstore.Window{Limit: 2, Offset: 9}); got != "" {
+		t.Errorf("subject, offset past the end = %q, want empty", got)
+	}
+
+	// Subsystems: distinct names in name order.
+	for _, name := range []string{"delta", "alpha", "charlie", "bravo", "alpha"} {
+		insert("in "+name, "windowed-subsystems", name)
+	}
+	subsystems := func(w memstore.Window) string {
+		t.Helper()
+		got, err := s.SubsystemsPage(ctx, "windowed-subsystems", w)
+		if err != nil {
+			t.Fatalf("SubsystemsPage(%+v): %v", w, err)
+		}
+		return strings.Join(got, " ")
+	}
+	if got, want := subsystems(memstore.Window{}), "alpha bravo charlie delta"; got != want {
+		t.Errorf("subsystems, whole = %q, want %q", got, want)
+	}
+	if got, want := subsystems(memstore.Window{Limit: 2, Offset: 1}), "bravo charlie"; got != want {
+		t.Errorf("subsystems, window 2@1 = %q, want %q", got, want)
+	}
+	if got := subsystems(memstore.Window{Offset: 9}); got != "" {
+		t.Errorf("subsystems, offset past the end = %q, want empty", got)
+	}
+
+	// Links: four edges out of one fact, in id order.
+	hub := insert("hub", "windowed-links", "")
+	var labels []string
+	for i := 1; i <= 4; i++ {
+		spoke := insert(fmt.Sprintf("spoke %d", i), "windowed-links", "")
+		linkType := "odd"
+		if i%2 == 0 {
+			linkType = "even"
+		}
+		label := fmt.Sprintf("l%d", i)
+		if _, err := s.LinkFacts(ctx, hub, spoke, linkType, false, label, nil); err != nil {
+			t.Fatalf("LinkFacts %s: %v", label, err)
+		}
+		labels = append(labels, label)
+	}
+	links := func(w memstore.Window, types ...string) string {
+		t.Helper()
+		got, err := s.LinksPage(ctx, hub, memstore.LinkOutbound, w, types...)
+		if err != nil {
+			t.Fatalf("LinksPage(%+v, %v): %v", w, types, err)
+		}
+		var out []string
+		for _, l := range got {
+			out = append(out, l.Label)
+		}
+		return strings.Join(out, " ")
+	}
+	if got, want := links(memstore.Window{}), strings.Join(labels, " "); got != want {
+		t.Errorf("links, whole = %q, want %q", got, want)
+	}
+	if got, want := links(memstore.Window{Limit: 2, Offset: 1}), "l2 l3"; got != want {
+		t.Errorf("links, window 2@1 = %q, want %q", got, want)
+	}
+	// The window counts rows that pass the type filter, not rows before it.
+	if got, want := links(memstore.Window{Limit: 1, Offset: 1}, "even"), "l4"; got != want {
+		t.Errorf("links of one type, window 1@1 = %q, want %q", got, want)
+	}
+
+	if _, err := s.HistoryPage(ctx, 0, "windowed", memstore.Window{Offset: -1}); err == nil {
+		t.Error("HistoryPage with a negative offset: want an error, got none")
+	}
+	if _, err := s.HistoryPage(ctx, chain[0], "", memstore.Window{Offset: -1}); err == nil {
+		t.Error("HistoryPage of a chain with a negative offset: want an error, got none")
+	}
+	if _, err := s.SubsystemsPage(ctx, "", memstore.Window{Offset: -1}); err == nil {
+		t.Error("SubsystemsPage with a negative offset: want an error, got none")
+	}
+	if _, err := s.LinksPage(ctx, hub, memstore.LinkBoth, memstore.Window{Offset: -1}); err == nil {
+		t.Error("LinksPage with a negative offset: want an error, got none")
 	}
 }
 

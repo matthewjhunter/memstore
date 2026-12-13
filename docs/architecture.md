@@ -170,14 +170,20 @@ Per-prompt recall fires on every user message in Claude Code. To avoid re-embedd
 
 ### HTTP surface
 
+**Lists.** Every endpoint that returns a list pages the same way, through `serveList` (`httpapi/listpage.go`) and `github.com/infodancer/web/paging`. With `size` the response is one page, default 50 and at most 200, as `{"items", "offset", "page_size", "has_prev", "has_next"}`, with a `Link` header (RFC 8288) carrying `rel="prev"` and `rel="next"`; `offset` picks the page. Without `size` it is a bare JSON array, capped by `limit` and skipped by `offset` when given. `limit` with `size` is a 400; unreadable values are clamped. The window is applied in the query, so a page costs its own rows plus one. The ranked search endpoints are not lists in this sense and take their `limit` in the request body.
+
 | Endpoint | Purpose |
 |----------|---------|
 | `GET /v1/health` | Unauthenticated liveness probe |
 | `POST /v1/facts` / `GET /v1/facts/{id}` | Insert / fetch |
+| `GET /v1/facts` | List facts. Filters: `subject`, `category`, `kind`, `subsystem`, `active=false`, `metadata_filters`, `ids`, `created_after`, `created_before`, and `exclude_kind` (repeatable). Order: `sort` (`id`, `created_at`, `subject`, `category`, `kind`, `use_count`, `last_used_at`) and `dir` (`asc`, `desc`), with the id as tie-break; an unknown value is a 400. Paged as every list is (below) |
+| `GET /v1/history/{subject}`, `GET /v1/facts/{id}/history` | Every version under a subject in creation order, or the supersession chain through one fact, oldest first. `Position` and `ChainLength` describe the whole list, not the page |
+| `GET /v1/facts/{id}/links` | Links on a fact in id order; `direction`, `types` |
+| `GET /v1/subsystems` | Distinct subsystem names in name order; `subject` |
 | `POST /v1/search` | Full hybrid search with optional rerank |
 | `POST /v1/recall` | Per-prompt context injection (called by `memstore-prompt.mjs`) |
 | `POST /v1/context/touch` | File access tracking |
-| `GET /v1/context/hints`, `POST /v1/context/hints/{id}/consume` | Proactive hints surfaced from the extraction pipeline (raw rows, for tooling) |
+| `GET /v1/context/hints`, `POST /v1/context/hints/{id}/consume` | Proactive hints surfaced from the extraction pipeline (raw rows, for tooling), best first with the id as tie-break |
 | `POST /v1/context/hints/render` | The same hints deduplicated, scored against the prompt in the body, and the relevant ones (cosine at or above `MEMSTORE_HINT_MIN_SIMILARITY`, default 0.5) rendered as one fenced block for the prompt hook to inject |
 | `GET /v1/context/hints/render` | As above without the relevance check, for prompt hooks that predate the POST form |
 | `POST /v1/citations/backfill` | Record the `[fact N]` citations already in the caller's session history into `fact_citations`; new transcripts are read on upload (`docs/citation-feedback.md`) |
