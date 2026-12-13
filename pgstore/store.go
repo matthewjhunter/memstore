@@ -21,7 +21,7 @@ import (
 	pgvector "github.com/pgvector/pgvector-go"
 )
 
-const schemaVersion = 12
+const schemaVersion = 13
 
 // factColumns is the canonical SELECT list for fact queries.
 // searchFTS has its own column list because it joins and adds ts_rank.
@@ -608,6 +608,11 @@ func (s *PostgresStore) migrate(ctx context.Context) error {
 	}
 	if version < 12 {
 		if err := s.migrateV12(ctx); err != nil {
+			return err
+		}
+	}
+	if version < 13 {
+		if err := s.migrateV13(ctx); err != nil {
 			return err
 		}
 	}

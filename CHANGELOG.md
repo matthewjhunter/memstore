@@ -29,6 +29,8 @@ In Go, `QueryOpts` gained `SortKey`, `SortDesc`, `Offset` and `ExcludeKinds`, an
 
 The window is applied in the query on every one of them. The supersession chain through a fact used to be walked a row at a time, one round trip per version; it is now found by a single recursive query and the page cut from that. `Position` and `ChainLength` in a history entry still describe the whole chain, so the entry at `offset=10` has `Position` 10. Pending hints gained a tie-break on id, without which two hints with the same score could swap places between calls.
 
+Schema version 13 adds an index on `superseded_by`. The walk back along a chain looks facts up by what superseded them, and so does the foreign-key check Postgres runs on every delete; both were a scan of every fact. The migration runs at startup and builds one partial index.
+
 In Go, `Window{Limit, Offset}` and `HistoryPage`, `LinksPage`, `SubsystemsPage` and `PendingHintsPage` sit beside the existing methods, which now return the zero window of their paged form. The ranked search endpoints are unchanged.
 
 ### Added -- the daemon names its version to authenticated callers
