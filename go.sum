@@ -36,8 +36,8 @@ github.com/infodancer/oidclient v0.9.1 h1:UBre0iYjiGPjhP1xGFldWi77r0C/rKerEWQhKt
 github.com/infodancer/oidclient v0.9.1/go.mod h1:R6hRaiawnXVOedrn/4RJR/hx93cD981fRefQo3hfsCQ=
 github.com/infodancer/smoke v0.1.1 h1:fktN4OXtibli7irpSjgzjzxYxnNnHZJDsXXs4RSGnC8=
 github.com/infodancer/smoke v0.1.1/go.mod h1:GS5zF/W2bErRud5bV/CWUhyDMtGOyWMxDHxIyNroYbk=
-github.com/infodancer/web/paging v0.1.1-0.20261213150826-a01e4d28e428 h1:HLJxX4bIB6giPV8AnqnflHIlGlaUcMmWT9ZvZrb53h0=
-github.com/infodancer/web/paging v0.1.1-0.20261213150826-a01e4d28e428/go.mod h1:XuY8OgMIvxpMZKtUWLRnoj+yxbcbypGwfnI/2WEtS50=
+github.com/infodancer/web/paging v0.1.1 h1:IFTs0btdqiB+vfbzbUmD4xlyhYSyjhhkzKcdTSMqrlw=
+github.com/infodancer/web/paging v0.1.1/go.mod h1:XuY8OgMIvxpMZKtUWLRnoj+yxbcbypGwfnI/2WEtS50=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=
