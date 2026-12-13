@@ -86,7 +86,8 @@ type Handler struct {
 	rerankDocBytes     int // search per-doc truncation budget; 0 = built-in default
 	recallDocBytes     int // recall per-doc truncation budget; 0 = built-in default
 
-	maxBodyBytes int64 // cap applied to every request body; default 64 MB
+	maxBodyBytes int64  // cap applied to every request body; default 64 MB
+	version      string // announced to authenticated callers in the Server header; empty announces nothing
 
 	hintMinSimilarity float64 // cosine a hint must reach against the prompt to be shown
 
@@ -195,6 +196,14 @@ func WithMaxBodyBytes(n int64) HandlerOpt {
 	return func(h *Handler) { h.maxBodyBytes = n }
 }
 
+// WithVersion sets the version the daemon announces in the Server header of
+// responses to authenticated callers, as "memstored/<version>". A client uses
+// it to tell which daemon it is talking to. Empty, the default, announces
+// nothing.
+func WithVersion(v string) HandlerOpt {
+	return func(h *Handler) { h.version = v }
+}
+
 // New creates an API handler backed by the given store.
 // If apiKey is non-empty, requests must include Authorization: Bearer <key>.
 func New(store memstore.Store, embedder embedding.Embedder, apiKey string, opts ...HandlerOpt) *Handler {
@@ -260,6 +269,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		r = r.WithContext(WithIdentity(r.Context(), Identity{Name: "legacy", Source: "legacy"}))
+	}
+
+	// Past this point the caller is authenticated, if the deployment
+	// authenticates at all. Only then is the version announced: the 401s above
+	// and the health probe say nothing about what is running.
+	if _, ok := IdentityFromContext(r.Context()); ok && h.version != "" {
+		w.Header().Set("Server", "memstored/"+h.version)
 	}
 
 	// Resolve per-request scoped store and session store at the auth boundary,
