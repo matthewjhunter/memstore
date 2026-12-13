@@ -170,7 +170,7 @@ Per-prompt recall fires on every user message in Claude Code. To avoid re-embedd
 
 ### HTTP surface
 
-**Lists.** Every endpoint that returns a list pages the same way, through `serveList` (`httpapi/listpage.go`) and `github.com/infodancer/web/paging`. With `size` the response is one page, default 50 and at most 200, as `{"items", "offset", "page_size", "has_prev", "has_next"}`, with a `Link` header (RFC 8288) carrying `rel="prev"` and `rel="next"`; `offset` picks the page. Without `size` it is a bare JSON array, capped by `limit` and skipped by `offset` when given. `limit` with `size` is a 400; unreadable values are clamped. The window is applied in the query, so a page costs its own rows plus one. The ranked search endpoints are not lists in this sense and take their `limit` in the request body.
+**Lists.** Every endpoint that returns a list pages the same way, through `serveList` (`httpapi/listpage.go`) and `github.com/infodancer/web/paging`. With `size` the response is one page, default 50 and at most 200, as `{"items", "offset", "page_size", "has_prev", "has_next"}`, with a `Link` header (RFC 8288) carrying `rel="prev"` and `rel="next"` as query-only references (`<?offset=50&size=25>`), so they resolve under whatever prefix the API is mounted at; `offset` picks the page. Without `size` it is a bare JSON array, capped by `limit` and skipped by `offset` when given. `limit` with `size` is a 400; unreadable values are clamped. The window is applied in the query, so a page costs its own rows plus one. The ranked search endpoints are not lists in this sense and take their `limit` in the request body.
 
 | Endpoint | Purpose |
 |----------|---------|

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -262,5 +265,83 @@ func TestHintsWithoutSessionStoreIsAnEmptyListInEitherShape(t *testing.T) {
 	decodeJSON(t, resp, &env)
 	if env.Items == nil || len(*env.Items) != 0 || env.HasNext {
 		t.Errorf("paged: got %+v, want an empty page", env)
+	}
+}
+
+// A client that follows rel="next" must land on the next page wherever the API
+// is mounted. The handler cannot see the prefix it is served under, so a Link
+// target that names a path names the wrong one; this walks the list by
+// resolving each target against the URL that was requested, as RFC 8288 says a
+// client does, through a real server mounted under the prefix.
+func TestLinkHeaderIsFollowableUnderAMountPrefix(t *testing.T) {
+	h, store := newTestHandler(t)
+	seedPagingFacts(t, store)
+	srv := httptest.NewServer(httpapi.Mount(httpapi.DefaultPrefix, h))
+	defer srv.Close()
+
+	next := regexp.MustCompile(`<([^>]*)>; rel="next"`)
+	prev := regexp.MustCompile(`<([^>]*)>; rel="prev"`)
+
+	current, err := url.Parse(srv.URL + httpapi.DefaultPrefix + "/v1/facts?sort=created_at&size=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var walked string
+	var lastLink string
+	var lastURL *url.URL
+	for page := 0; ; page++ {
+		if page > 5 {
+			t.Fatalf("following rel=next did not terminate; walked %q", walked)
+		}
+		resp, err := http.Get(current.String())
+		if err != nil {
+			t.Fatalf("GET %s: %v", current, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s: status = %d, want 200", current, resp.StatusCode)
+		}
+		var env struct {
+			Items []memstore.Fact `json:"items"`
+		}
+		decodeJSON(t, resp, &env)
+		walked += contentsOf(env.Items)
+		lastLink, lastURL = resp.Header.Get("Link"), current
+
+		m := next.FindStringSubmatch(lastLink)
+		if m == nil {
+			break
+		}
+		ref, err := url.Parse(m[1])
+		if err != nil {
+			t.Fatalf("Link target %q: %v", m[1], err)
+		}
+		current = current.ResolveReference(ref)
+	}
+	if walked != "abcde" {
+		t.Errorf("walk by rel=next = %q, want %q", walked, "abcde")
+	}
+
+	// And back one page from the last.
+	m := prev.FindStringSubmatch(lastLink)
+	if m == nil {
+		t.Fatalf("last page has no rel=prev: Link = %q", lastLink)
+	}
+	ref, err := url.Parse(m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(lastURL.ResolveReference(ref).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("following rel=prev: status = %d, want 200", resp.StatusCode)
+	}
+	var env struct {
+		Items []memstore.Fact `json:"items"`
+	}
+	decodeJSON(t, resp, &env)
+	if got := contentsOf(env.Items); got != "cd" {
+		t.Errorf("page before the last = %q, want %q", got, "cd")
 	}
 }
