@@ -735,31 +735,3 @@ func TestClient_ListSortOffsetExclude(t *testing.T) {
 		}
 	}
 }
-
-// A daemon that predates sorting ignores the parameters and answers 200 with
-// everything in id order. The client must not hand that back as the page asked
-// for.
-func TestClient_ListRefusesADaemonThatIgnoredTheOrder(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`[{"ID":1,"Content":"oldest"}]`))
-	}))
-	defer srv.Close()
-	c := httpclient.New(srv.URL, "")
-	ctx := context.Background()
-
-	for _, opts := range []memstore.QueryOpts{
-		{SortKey: "created_at"},
-		{SortDesc: true},
-		{Offset: 25},
-		{ExcludeKinds: []string{"task"}},
-	} {
-		if _, err := c.List(ctx, opts); err == nil {
-			t.Errorf("List(%+v) against a daemon that sent no sort header: want an error, got none", opts)
-		}
-	}
-	// A plain list asks for nothing such a daemon lacks, and still works.
-	if facts, err := c.List(ctx, memstore.QueryOpts{Subject: "x", Limit: 5}); err != nil || len(facts) != 1 {
-		t.Errorf("plain List against an older daemon: facts=%d err=%v, want 1 and nil", len(facts), err)
-	}
-}

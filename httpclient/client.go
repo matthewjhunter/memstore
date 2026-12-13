@@ -159,23 +159,10 @@ func (c *Client) List(ctx context.Context, opts memstore.QueryOpts) ([]memstore.
 		q.Set("offset", strconv.Itoa(opts.Offset))
 	}
 	var facts []memstore.Fact
-	var hdr http.Header
-	if err := c.doWithRetryCapturing(ctx, "GET", "/v1/facts?"+q.Encode(), nil, &facts, &hdr); err != nil {
+	if err := c.get(ctx, "/v1/facts?"+q.Encode(), &facts); err != nil {
 		return nil, err
 	}
-	// A daemon from before these options ignores the parameters and answers
-	// 200 with the whole list in id order: the wrong rows, looking like
-	// success. It also sends no sort header, which is how it is told apart.
-	if usesListOrdering(opts) && hdr.Get(memstore.ListSortHeader) == "" {
-		return nil, errors.New("httpclient: listing facts: the daemon ignored sort, offset or exclude_kind; it predates them and needs upgrading")
-	}
 	return facts, nil
-}
-
-// usesListOrdering reports whether opts asks for anything an older daemon
-// would silently drop.
-func usesListOrdering(opts memstore.QueryOpts) bool {
-	return opts.SortKey != "" || opts.SortDesc || opts.Offset > 0 || len(opts.ExcludeKinds) > 0
 }
 
 func (c *Client) Delete(ctx context.Context, id int64) error {

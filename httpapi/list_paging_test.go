@@ -11,8 +11,7 @@ import (
 )
 
 // seedPagingFacts inserts five facts whose creation order is the reverse of
-// their id order, one of them a task, and returns nothing: the tests read them
-// back by content.
+// their id order, one of them a task. The tests read them back by content.
 func seedPagingFacts(t *testing.T, store memstore.Store) {
 	t.Helper()
 	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -28,13 +27,7 @@ func seedPagingFacts(t *testing.T, store memstore.Store) {
 	}
 }
 
-func listContents(t *testing.T, resp *http.Response) string {
-	t.Helper()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
-	}
-	var facts []memstore.Fact
-	decodeJSON(t, resp, &facts)
+func contentsOf(facts []memstore.Fact) string {
 	var b strings.Builder
 	for _, f := range facts {
 		b.WriteString(f.Content)
@@ -42,54 +35,112 @@ func listContents(t *testing.T, resp *http.Response) string {
 	return b.String()
 }
 
+// Without ?size= the response is the bare array it has always been, now in
+// whatever order was asked for.
 func TestList_SortOffsetAndExclude(t *testing.T) {
 	h, store := newTestHandler(t)
 	seedPagingFacts(t, store)
 
 	for _, tc := range []struct {
-		name, query        string
-		want               string
-		wantSort, wantMore string
+		name, query string
+		want        string
 	}{
-		// With no new parameter the body is what it always was: every row,
-		// oldest id first. The sort header is still sent, so a caller can tell
-		// this daemon from one that would ignore the parameters.
-		{"no parameters", "", "edcba", "id asc", ""},
-		{"limit alone still means the first N by id", "limit=2", "ed", "id asc", ""},
-		{"limit with offset, no page probe", "limit=2&offset=2", "cb", "id asc", ""},
-		{"offset alone returns the rest", "offset=3", "ba", "id asc", ""},
-		{"sort ascending is the default direction", "sort=created_at", "abcde", "created_at asc", ""},
-		{"sort descending", "sort=created_at&dir=desc", "edcba", "created_at desc", ""},
-		{"dir without sort reverses the default order", "dir=desc", "abcde", "id desc", ""},
-		{"first page", "sort=created_at&dir=asc&size=2", "ab", "created_at asc", "true"},
-		{"second page", "sort=created_at&dir=asc&size=2&offset=2", "cd", "created_at asc", "true"},
-		{"last page, short", "sort=created_at&dir=asc&size=2&offset=4", "e", "created_at asc", "false"},
-		// Five rows in pages of five: the page is full and nothing follows it.
-		// Reading "full page" as "more to come" would send the caller for an
-		// empty one.
-		{"exactly full last page", "sort=created_at&size=5", "abcde", "created_at asc", "false"},
-		{"offset past the end", "size=2&offset=40", "", "id asc", "false"},
-		{"excluded kind does not shorten the page", "sort=created_at&size=3&exclude_kind=task", "abd", "created_at asc", "true"},
-		{"several excluded kinds", "sort=created_at&exclude_kind=task&exclude_kind=absent", "abde", "created_at asc", ""},
-		{"exclusion with existing filters", "subject=paging&category=test&exclude_kind=task&sort=id&dir=desc&size=10", "abde", "id desc", "false"},
-		{"kind and sort", "kind=task&sort=created_at&dir=desc", "c", "created_at desc", ""},
-		// Paging input is clamped rather than refused, as the shared paging
-		// package does everywhere it is used.
-		{"oversized page is capped", "size=100000", "edcba", "id asc", "false"},
-		{"unreadable size falls back to the default", "size=lots", "edcba", "id asc", "false"},
-		{"unreadable offset is the first page", "size=2&offset=two", "ed", "id asc", "true"},
-		{"negative offset is the first page", "size=2&offset=-4", "ed", "id asc", "true"},
+		{"no parameters", "", "edcba"},
+		{"limit alone still means the first N by id", "limit=2", "ed"},
+		{"limit with offset", "limit=2&offset=2", "cb"},
+		{"offset alone returns the rest", "offset=3", "ba"},
+		{"unreadable offset is clamped to the start", "offset=two", "edcba"},
+		{"sort ascending is the default direction", "sort=created_at", "abcde"},
+		{"sort descending", "sort=created_at&dir=desc", "edcba"},
+		{"dir without sort reverses the default order", "dir=desc", "abcde"},
+		{"several excluded kinds", "sort=created_at&exclude_kind=task&exclude_kind=absent", "abde"},
+		{"exclusion with existing filters", "subject=paging&category=test&exclude_kind=task&sort=id&dir=desc&limit=10", "abde"},
+		{"kind and sort", "kind=task&sort=created_at&dir=desc", "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := doJSON(t, h, "GET", "/v1/facts?"+tc.query, nil)
-			if got := listContents(t, resp); got != tc.want {
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			var facts []memstore.Fact
+			decodeJSON(t, resp, &facts)
+			if got := contentsOf(facts); got != tc.want {
 				t.Errorf("rows = %q, want %q", got, tc.want)
 			}
-			if got := resp.Header.Get(memstore.ListSortHeader); got != tc.wantSort {
-				t.Errorf("%s = %q, want %q", memstore.ListSortHeader, got, tc.wantSort)
+			if got := resp.Header.Get("Link"); got != "" {
+				t.Errorf("Link = %q on an unpaged list, want none", got)
 			}
-			if got := resp.Header.Get(memstore.ListHasMoreHeader); got != tc.wantMore {
-				t.Errorf("%s = %q, want %q", memstore.ListHasMoreHeader, got, tc.wantMore)
+		})
+	}
+}
+
+// With ?size= the response is one page in the shared paging envelope, and the
+// Link header carries the same prev/next signal.
+func TestList_Paged(t *testing.T) {
+	h, store := newTestHandler(t)
+	seedPagingFacts(t, store)
+
+	const base = "/v1/facts?"
+	for _, tc := range []struct {
+		name, query      string
+		want             string
+		offset, size     int
+		hasPrev, hasNext bool
+		link             string
+	}{
+		{"first page", "dir=asc&size=2&sort=created_at", "ab", 0, 2, false, true,
+			`<` + base + `dir=asc&offset=2&size=2&sort=created_at>; rel="next"`},
+		{"second page", "dir=asc&offset=2&size=2&sort=created_at", "cd", 2, 2, true, true,
+			`<` + base + `dir=asc&size=2&sort=created_at>; rel="prev", <` + base + `dir=asc&offset=4&size=2&sort=created_at>; rel="next"`},
+		{"last page, short", "offset=4&size=2&sort=created_at", "e", 4, 2, true, false,
+			`<` + base + `offset=2&size=2&sort=created_at>; rel="prev"`},
+		// Five rows in pages of five: the page is full and nothing follows it.
+		// Reading "full page" as "more to come" would send the caller for an
+		// empty one.
+		{"exactly full only page", "size=5&sort=created_at", "abcde", 0, 5, false, false, ""},
+		{"offset past the end", "offset=40&size=2", "", 40, 2, true, false,
+			`<` + base + `offset=38&size=2>; rel="prev"`},
+		{"excluded kind does not shorten the page", "exclude_kind=task&size=3&sort=created_at", "abd", 0, 3, false, true,
+			`<` + base + `exclude_kind=task&offset=3&size=3&sort=created_at>; rel="next"`},
+		// Paging input is clamped rather than refused, as the shared paging
+		// package does wherever it is used. The envelope reports what was
+		// applied.
+		{"oversized page is capped", "size=100000", "edcba", 0, 200, false, false, ""},
+		{"unreadable size falls back to the default", "size=lots", "edcba", 0, 50, false, false, ""},
+		{"unreadable offset is the first page", "offset=two&size=2", "ed", 0, 2, false, true,
+			`<` + base + `offset=2&size=2>; rel="next"`},
+		{"negative offset is the first page", "offset=-4&size=2", "ed", 0, 2, false, true,
+			`<` + base + `offset=2&size=2>; rel="next"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doJSON(t, h, "GET", base+tc.query, nil)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			// Decoded by field name, not through paging.Page, so that a
+			// renamed key in the envelope fails here.
+			var page struct {
+				Items    *[]memstore.Fact `json:"items"`
+				Offset   *int             `json:"offset"`
+				PageSize *int             `json:"page_size"`
+				HasPrev  *bool            `json:"has_prev"`
+				HasNext  *bool            `json:"has_next"`
+			}
+			decodeJSON(t, resp, &page)
+			if page.Items == nil || page.Offset == nil || page.PageSize == nil || page.HasPrev == nil || page.HasNext == nil {
+				t.Fatalf("envelope is missing a field or has a null items: %+v", page)
+			}
+			if got := contentsOf(*page.Items); got != tc.want {
+				t.Errorf("items = %q, want %q", got, tc.want)
+			}
+			if *page.Offset != tc.offset || *page.PageSize != tc.size {
+				t.Errorf("offset, page_size = %d, %d; want %d, %d", *page.Offset, *page.PageSize, tc.offset, tc.size)
+			}
+			if *page.HasPrev != tc.hasPrev || *page.HasNext != tc.hasNext {
+				t.Errorf("has_prev, has_next = %v, %v; want %v, %v", *page.HasPrev, *page.HasNext, tc.hasPrev, tc.hasNext)
+			}
+			if got := resp.Header.Get("Link"); got != tc.link {
+				t.Errorf("Link = %q\n       want %q", got, tc.link)
 			}
 		})
 	}
@@ -107,6 +158,7 @@ func TestList_RejectsBadSort(t *testing.T) {
 		"sort=created_at%20desc",
 		"sort=created_at&dir=down",
 		"dir=DESC",
+		"sort=",
 		"size=2&limit=2",
 		"exclude_kind=",
 	} {

@@ -558,19 +558,13 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 		n, _ := strconv.Atoi(v)
 		opts.Limit = n
 	}
-	if !memstore.ValidListSortKey(q.Get("sort")) {
-		writeError(w, http.StatusBadRequest, "invalid sort: want one of "+strings.Join(memstore.ListSortKeys(), ", "))
+	sort, err := paging.ParseSort(r, paging.Sort{Key: "id"}, memstore.ListSortKeys()...)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, `invalid sort or dir: sort is one of `+
+			strings.Join(memstore.ListSortKeys(), ", ")+`; dir is "asc" or "desc"`)
 		return
 	}
-	opts.SortKey = q.Get("sort")
-	switch q.Get("dir") {
-	case "", "asc":
-	case "desc":
-		opts.SortDesc = true
-	default:
-		writeError(w, http.StatusBadRequest, `invalid dir: want "asc" or "desc"`)
-		return
-	}
+	opts.SortKey, opts.SortDesc = sort.Key, sort.Desc
 	if kinds, ok := q["exclude_kind"]; ok {
 		if slices.Contains(kinds, "") {
 			writeError(w, http.StatusBadRequest, "invalid exclude_kind: empty value")
@@ -619,27 +613,31 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	store := storeFromCtx(r.Context(), h.store)
-	var facts []memstore.Fact
-	var err error
-	if paged {
-		var page paging.Page[memstore.Fact]
-		page, err = paging.Paginate(pp, func(limit, offset int) ([]memstore.Fact, error) {
-			o := opts
-			o.Limit, o.Offset = limit, offset
-			return store.List(r.Context(), o)
-		})
-		facts = page.Items
-		w.Header().Set(memstore.ListHasMoreHeader, strconv.FormatBool(page.HasNext))
-	} else {
-		facts, err = store.List(r.Context(), opts)
+	if !paged {
+		facts, err := store.List(r.Context(), opts)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, facts)
+		return
 	}
+
+	// A request with ?size= gets one page as the shared paging envelope, with
+	// the same prev/next signal in a Link header.
+	page, err := paging.Paginate(pp, func(limit, offset int) ([]memstore.Fact, error) {
+		o := opts
+		o.Limit, o.Offset = limit, offset
+		return store.List(r.Context(), o)
+	})
 	if err != nil {
-		w.Header().Del(memstore.ListHasMoreHeader)
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	w.Header().Set(memstore.ListSortHeader, listSortHeaderValue(opts))
-	writeJSON(w, http.StatusOK, facts)
+	if link := page.LinkHeader(r.URL); link != "" {
+		w.Header().Set("Link", link)
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 // Page size bounds for GET /v1/facts when the request asks for a page with
@@ -649,18 +647,6 @@ const (
 	listDefaultPageSize = 50
 	listMaxPageSize     = 200
 )
-
-// listSortHeaderValue renders the order a list was returned in.
-func listSortHeaderValue(opts memstore.QueryOpts) string {
-	key, dir := opts.SortKey, "asc"
-	if key == "" {
-		key = "id"
-	}
-	if opts.SortDesc {
-		dir = "desc"
-	}
-	return key + " " + dir
-}
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathInt64(r, w, "id")

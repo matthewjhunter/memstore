@@ -430,25 +430,6 @@ var listSortKeys = []string{"id", "created_at", "subject", "category", "kind", "
 // ListSortKeys returns the sort keys QueryOpts.SortKey accepts.
 func ListSortKeys() []string { return slices.Clone(listSortKeys) }
 
-// ValidListSortKey reports whether key is one List can order by. The empty key
-// is valid and means the default.
-func ValidListSortKey(key string) bool {
-	return key == "" || slices.Contains(listSortKeys, key)
-}
-
-// List paging headers, carried on the GET /v1/facts response. The body is a
-// bare JSON array and stays one, so what a caller needs beyond the rows rides
-// here, as the search telemetry does.
-//
-// ListSortHeader echoes the order applied, as "<key> <asc|desc>". It is sent on
-// every response, so its absence tells a caller the daemon predates sort,
-// offset and exclude_kind and ignored them. ListHasMoreHeader is sent when the
-// request carried a limit, and says whether rows remain past this page.
-const (
-	ListSortHeader    = "X-Memstore-Sort"
-	ListHasMoreHeader = "X-Memstore-Has-More"
-)
-
 // HistoryEntry wraps a Fact with its position in a supersession chain.
 type HistoryEntry struct {
 	Fact        Fact
