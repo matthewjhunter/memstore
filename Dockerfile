@@ -8,7 +8,11 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /memstored ./cmd/memstored
+# The build context has no .git, so the toolchain cannot stamp a version into
+# the binary. The image build passes one in; without it the daemon simply
+# announces none.
+ARG VERSION=""
+RUN CGO_ENABLED=0 go build -ldflags "-X main.version=${VERSION}" -o /memstored ./cmd/memstored
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates
