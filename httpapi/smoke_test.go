@@ -7,6 +7,7 @@ import (
 
 	"github.com/infodancer/smoke"
 	"github.com/matthewjhunter/memstore"
+	"github.com/matthewjhunter/memstore/httpapi"
 )
 
 // TestSmokeManifestCoverage is the coverage gate: every route the handler
@@ -49,11 +50,14 @@ func TestSmokeProbeReadRoutes(t *testing.T) {
 		t.Fatalf("seed link: %v", err)
 	}
 
-	srv := httptest.NewServer(h) // newTestHandler builds with auth disabled
+	// Probed as the daemon serves it, under the mount prefix: the security
+	// headers smoke holds every response to are set by Mount, not by the
+	// handler. newTestHandler builds with auth disabled.
+	srv := httptest.NewServer(httpapi.Mount(httpapi.DefaultPrefix, h))
 	defer srv.Close()
 
 	report, err := smoke.Run(ctx, h.Manifest(), smoke.RunOptions{
-		BaseURL:       srv.URL,
+		BaseURL:       srv.URL + httpapi.DefaultPrefix,
 		Target:        smoke.Preview, // reads + writes eligible...
 		IncludeWrites: false,         // ...but writes stay off, so only reads probe
 		Concurrency:   1,             // serial: in-memory SQLite is single-connection
