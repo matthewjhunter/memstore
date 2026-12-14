@@ -26,6 +26,10 @@ const DefaultPrefix = "/memstore"
 // mounted under. Anything that emits an absolute URL (OAuth metadata, a
 // redirect, a link in a web UI) has to be told its public base by the host.
 //
+// Mount sets the security headers (see SecurityHeaders) on every response, for
+// the same reason it owns the prefix: they are a property of the daemon, not
+// of any one module.
+//
 // /.well-known/ is reserved here and never delegated by accident. Well-known
 // URIs are root-scoped by specification and cannot be prefixed: RFC 9728 puts
 // the resource path after the well-known segment, so a protected-resource
@@ -33,7 +37,7 @@ const DefaultPrefix = "/memstore"
 // memstore/mcp -- rooted, not nested. Reserving it keeps the space the host's,
 // so the second module to want a well-known document cannot collide with the
 // first.
-func Mount(prefix string, api http.Handler, opts ...MountOpt) *http.ServeMux {
+func Mount(prefix string, api http.Handler, opts ...MountOpt) http.Handler {
 	prefix = "/" + strings.Trim(prefix, "/")
 
 	var cfg mountConfig
@@ -66,5 +70,9 @@ func Mount(prefix string, api http.Handler, opts ...MountOpt) *http.ServeMux {
 	// while clients were moved onto the prefix; it was removed on 2026-08-27
 	// once every configured client addressed /memstore/, and a request at the
 	// root now gets the mux's own 404.
-	return top
+	//
+	// The security headers wrap the whole composition rather than the API, so
+	// they are on every response the daemon sends: a module mounted here later
+	// gets them without asking, and so do the redirect and the 404.
+	return withSecurityHeaders(top)
 }

@@ -77,3 +77,40 @@ func TestMount_WellKnownIsReservedForTheHost(t *testing.T) {
 		t.Errorf("well-known status = %d, want 404 from the host rather than an API answer", resp.StatusCode)
 	}
 }
+
+// Every response the daemon sends carries the security headers, whatever
+// answered it: an API route, the redirect at the bare prefix, or the mux's own
+// 404 for a path nothing is mounted at.
+func TestMount_SetsSecurityHeadersOnEveryResponse(t *testing.T) {
+	h, _ := newTestHandler(t)
+	srv := httptest.NewServer(httpapi.Mount(httpapi.DefaultPrefix, h))
+	defer srv.Close()
+
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	want := httpapi.SecurityHeaders()
+	if len(want) == 0 {
+		t.Fatal("SecurityHeaders is empty")
+	}
+	for _, path := range []string{"/memstore/v1/health", "/memstore", "/nothing-here"} {
+		resp, err := client.Get(srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		for name, value := range want {
+			if got := resp.Header.Get(name); got != value {
+				t.Errorf("GET %s: %s = %q, want %q", path, name, got, value)
+			}
+		}
+	}
+	for _, name := range []string{
+		"Content-Security-Policy", "X-Content-Type-Options", "X-Frame-Options",
+		"Referrer-Policy", "Permissions-Policy", "Strict-Transport-Security",
+	} {
+		if want[name] == "" {
+			t.Errorf("SecurityHeaders does not set %s", name)
+		}
+	}
+}

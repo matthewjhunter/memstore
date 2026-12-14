@@ -7,6 +7,10 @@ breaking changes can land in minor releases (and have).
 
 ## [Unreleased]
 
+### Added -- security headers on every response
+
+The daemon sent no security headers. Every response now carries `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy` and `Strict-Transport-Security`, set by `httpapi.Mount` around everything it composes, so an error, the redirect at the bare prefix and a 404 carry them as an API response does. The values are the strict defaults of `github.com/infodancer/web/httpsec` with a tighter policy: the daemon serves no pages, so its `Content-Security-Policy` allows nothing (`default-src 'none'`, no framing), and a response that a browser ever renders as a document can run and load nothing. `httpapi.SecurityHeaders()` reports the set. `Mount` now returns an `http.Handler` rather than a `*http.ServeMux`.
+
 ### Added -- `GET /v1/facts` sorts and pages
 
 The list came back in id order with no way to change it and no way to skip rows, so `limit` meant the oldest N, and a caller that wanted the newest page read the whole list and sorted it.
