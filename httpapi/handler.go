@@ -1067,6 +1067,13 @@ func writeStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
+	// A request the stored state does not allow, such as deleting a fact that
+	// superseded another (#266). The message is the store's own and says what
+	// to do instead; the client maps the status back to the sentinel.
+	if errors.Is(err, memstore.ErrConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	writeError(w, http.StatusInternalServerError, err.Error())
 }
 
