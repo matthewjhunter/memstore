@@ -34,8 +34,10 @@ github.com/infodancer/logging/httplog v0.1.2 h1:c75RJF5G4Hj/uZ8NA5iELY2iDN8t7cDZ
 github.com/infodancer/logging/httplog v0.1.2/go.mod h1:mloHIlKZcl9ISGDPSJilwLC37MFCofJS1LxYVRlPrpQ=
 github.com/infodancer/oidclient v0.9.1 h1:UBre0iYjiGPjhP1xGFldWi77r0C/rKerEWQhKtkpJc8=
 github.com/infodancer/oidclient v0.9.1/go.mod h1:R6hRaiawnXVOedrn/4RJR/hx93cD981fRefQo3hfsCQ=
-github.com/infodancer/smoke v0.1.1 h1:fktN4OXtibli7irpSjgzjzxYxnNnHZJDsXXs4RSGnC8=
-github.com/infodancer/smoke v0.1.1/go.mod h1:GS5zF/W2bErRud5bV/CWUhyDMtGOyWMxDHxIyNroYbk=
+github.com/infodancer/smoke v0.1.3 h1:jwNEpdDKHga1aGasrdM+oFBQKaNI5hAOzfe8zct/ZqE=
+github.com/infodancer/smoke v0.1.3/go.mod h1:GS5zF/W2bErRud5bV/CWUhyDMtGOyWMxDHxIyNroYbk=
+github.com/infodancer/web/httpsec v0.2.2 h1:6ab+0gHhA7tCs0bfyXk1Cdod6JvxfIc+sEmKo9aFXSA=
+github.com/infodancer/web/httpsec v0.2.2/go.mod h1:ohW7xzX1WkPkhVxwGPx2NcpYrr0GW+6XSkqCstaf7Eg=
 github.com/infodancer/web/paging v0.1.1 h1:IFTs0btdqiB+vfbzbUmD4xlyhYSyjhhkzKcdTSMqrlw=
 github.com/infodancer/web/paging v0.1.1/go.mod h1:XuY8OgMIvxpMZKtUWLRnoj+yxbcbypGwfnI/2WEtS50=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
