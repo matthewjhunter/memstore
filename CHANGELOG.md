@@ -49,6 +49,10 @@ Each archived session also leaves facts: a `session` fact (title, span, working 
 
 The write screen applies to these facts like any other, and a summary that recaps a session's instructions sometimes trips it. A refusal costs that one fact and nothing else: the upload succeeds, the session and its other compactions are recorded, the refused summary is still whole in `session_compactions`, and a refused title is left off the session fact. The upload response and `backfill-sessions` report the number refused as `screened`. Whether such text should be admitted is the screening policy's decision (`--screen-detect-write`), and nothing here exempts it.
 
+### Fixed -- deleting a fact that superseded another answered 500 with the database's error
+
+`DELETE /v1/facts/{id}` on a fact that superseded an older one was refused by a foreign key, and the refusal went to the client as a 500 whose body was the Postgres error, constraint name included. It is now a 409 with a message that names the fact in the way ("fact 9 supersedes fact 7, which must be deleted first"), and nothing from the driver. A supersession chain is still deleted oldest first; the caller is now told so. The store reports it as the new `memstore.ErrConflict`, which the Go client restores from the 409, and `memory_delete` reports it as a rejected write with the same message rather than a tool failure. `TestConformance/DeleteSupersedingFact` pins the behaviour.
+
 ### Fixed -- a long prompt switched recall's rerank off
 
 A cross-encoder scores the query and a document as one input, and the backend rejects a pair larger than its batch. Recall capped the documents and shrank them on rejection, but sent the prompt whole as the query, so a prompt with a pasted log in it was rejected at every document size (`input (2536 tokens) is too large to process`) and the recall fell back to first-stage order with no threshold applied. The rerank query is now at most 2000 bytes: a prompt that fits is sent unchanged, and a longer one keeps its start and end and drops the middle.

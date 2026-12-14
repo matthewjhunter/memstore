@@ -176,6 +176,7 @@ Per-prompt recall fires on every user message in Claude Code. To avoid re-embedd
 |----------|---------|
 | `GET /v1/health` | Unauthenticated liveness probe |
 | `POST /v1/facts` / `GET /v1/facts/{id}` | Insert / fetch |
+| `DELETE /v1/facts/{id}` | Delete a fact. A fact that superseded another is refused with 409 and a message naming the fact to delete first, so a chain is deleted oldest first; 404 for an id that does not exist |
 | `GET /v1/facts` | List facts. Filters: `subject`, `category`, `kind`, `subsystem`, `active=false`, `metadata_filters`, `ids`, `created_after`, `created_before`, and `exclude_kind` (repeatable). Order: `sort` (`id`, `created_at`, `subject`, `category`, `kind`, `use_count`, `last_used_at`) and `dir` (`asc`, `desc`), with the id as tie-break; an unknown value is a 400. Paged as every list is (below) |
 | `GET /v1/history/{subject}`, `GET /v1/facts/{id}/history` | Every version under a subject in creation order, or the supersession chain through one fact, oldest first. `Position` and `ChainLength` describe the whole list, not the page |
 | `GET /v1/facts/{id}/links` | Links on a fact in id order; `direction`, `types` |
