@@ -658,6 +658,35 @@ func TestHandleDelete_Basic(t *testing.T) {
 	}
 }
 
+// A delete the store refuses because the fact superseded another is the
+// caller's to fix, so it is reported as a rejected write with the reason, not
+// as a tool failure.
+func TestHandleDelete_SupersedingFactIsRejected(t *testing.T) {
+	srv, store, emb := newTestServer(t)
+	ctx := context.Background()
+
+	oldID := insertFact(t, store, emb, "first version", "chain", "note")
+	newID := insertFact(t, store, emb, "second version", "chain", "note")
+	if err := store.Supersede(ctx, oldID, newID); err != nil {
+		t.Fatal(err)
+	}
+
+	result, out, err := srv.HandleDelete(ctx, nil, mcpserver.DeleteInput{ID: newID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.IsError {
+		t.Errorf("a refused delete was reported as a tool failure: %s", resultText(t, result))
+	}
+	if out.Status == "deleted" {
+		t.Errorf("status = %q for a delete that did not happen", out.Status)
+	}
+	text := resultText(t, result)
+	if want := fmt.Sprintf("fact %d", oldID); !strings.Contains(text, want) {
+		t.Errorf("message %q does not name the superseded %s", text, want)
+	}
+}
+
 func TestHandleDelete_InvalidID(t *testing.T) {
 	srv, _, _ := newTestServer(t)
 	ctx := context.Background()
