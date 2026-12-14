@@ -1527,12 +1527,65 @@ func (s *PostgresStore) Delete(ctx context.Context, id int64) error {
 		[]any{id, s.namespace})
 	ct, err := s.pool.Exec(ctx, q, args...)
 	if err != nil {
+		if isSupersededByViolation(err) {
+			return s.supersedesConflict(ctx, id)
+		}
 		return fmt.Errorf("pgstore: deleting fact %d: %w", id, err)
 	}
 	if ct.RowsAffected() == 0 {
 		return fmt.Errorf("pgstore: fact %d %w", id, memstore.ErrNotFound)
 	}
 	return nil
+}
+
+// supersededByConstraint is the name Postgres gives the foreign key declared
+// inline on memstore_facts.superseded_by. It has no ON DELETE action, so
+// deleting a fact that another fact names as its successor is refused. That
+// refusal is the rule Delete enforces, and the database is the one place that
+// can enforce it without a race, so Delete lets it and translates the answer.
+const supersededByConstraint = "memstore_facts_superseded_by_fkey"
+
+func isSupersededByViolation(err error) bool {
+	pgErr, ok := errors.AsType[*pgconn.PgError](err)
+	return ok && pgErr.Code == "23503" && pgErr.ConstraintName == supersededByConstraint
+}
+
+// supersedesConflict builds the error for a delete the foreign key refused. It
+// names the facts in the way, at most a few, and only those the caller could
+// read anyway: the lookup carries the same namespace and user scope as the
+// delete. The driver's own error is deliberately dropped, not wrapped -- it
+// names the constraint and the table, and this message reaches API clients.
+//
+// The lookup runs after the refusal and outside any transaction with it, so it
+// can disagree with what the database saw. That only costs the message its
+// detail; the refusal itself came from the constraint.
+func (s *PostgresStore) supersedesConflict(ctx context.Context, id int64) error {
+	const most = 5
+	q, args := s.userPredicate(
+		`SELECT id FROM memstore_facts WHERE superseded_by = $1 AND namespace = $2`,
+		[]any{id, s.namespace})
+	q += fmt.Sprintf(` ORDER BY id LIMIT %d`, most+1)
+
+	var blocking []string
+	if rows, err := s.pool.Query(ctx, q, args...); err == nil {
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err == nil {
+			for _, prev := range ids {
+				blocking = append(blocking, fmt.Sprintf("fact %d", prev))
+			}
+		}
+	}
+	switch {
+	case len(blocking) == 0:
+		return fmt.Errorf("pgstore: fact %d supersedes another fact, which must be deleted first: %w",
+			id, memstore.ErrConflict)
+	case len(blocking) > most:
+		return fmt.Errorf("pgstore: fact %d supersedes %s and others, which must be deleted first: %w",
+			id, strings.Join(blocking[:most], ", "), memstore.ErrConflict)
+	default:
+		return fmt.Errorf("pgstore: fact %d supersedes %s, which must be deleted first: %w",
+			id, strings.Join(blocking, ", "), memstore.ErrConflict)
+	}
 }
 
 // Get retrieves a single fact by ID. Returns nil if not found.

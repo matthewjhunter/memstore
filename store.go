@@ -488,6 +488,16 @@ type Link struct {
 // naming the id that missed.
 var ErrNotFound = errors.New("not found")
 
+// ErrConflict is reported when an operation is well-formed and names a row that
+// exists, but the stored state does not allow it. Today that is one case:
+// Delete of a fact that superseded another, which would leave the older fact
+// pointing at nothing. The message names the fact in the way, so the caller can
+// act on it; delete that one first.
+//
+// Like ErrNotFound it marks a caller's mistake rather than a store failure, and
+// it is wrapped with %w for the same reason. Over HTTP it is a 409.
+var ErrConflict = errors.New("conflicts with stored state")
+
 // ErrNotPermitted is reported by StoreScoper when it declines to issue a
 // handle carrying authority the principal does not have. It is deliberately
 // distinct from ErrNotFound: nothing was looked for and nothing was missing --
