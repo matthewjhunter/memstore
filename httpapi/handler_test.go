@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,6 +172,41 @@ func TestDelete(t *testing.T) {
 	resp = doJSON(t, h, "GET", "/v1/facts/"+itoa(id), nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("get after delete: expected 404, got %d", resp.StatusCode)
+	}
+}
+
+// Deleting a fact that superseded another is a conflict with the stored state,
+// not a server fault, and the body says what to do without quoting the
+// database (#266).
+func TestDelete_SupersedingFactIs409(t *testing.T) {
+	h, store := newTestHandler(t)
+	ctx := context.Background()
+
+	oldID, err := store.Insert(ctx, memstore.Fact{Content: "v1", Subject: "chain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := store.Insert(ctx, memstore.Fact{Content: "v2", Subject: "chain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Supersede(ctx, oldID, newID); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := doJSON(t, h, "DELETE", "/v1/facts/"+itoa(newID), nil)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("delete of a superseding fact: status = %d, want 409", resp.StatusCode)
+	}
+	var body map[string]string
+	decodeJSON(t, resp, &body)
+	if want := "fact " + itoa(oldID); !strings.Contains(body["error"], want) {
+		t.Errorf("error %q does not name the superseded %s", body["error"], want)
+	}
+	for _, leak := range []string{"fkey", "constraint", "SQLSTATE", "superseded_by", "memstore_facts"} {
+		if strings.Contains(body["error"], leak) {
+			t.Errorf("error %q leaks store detail %q", body["error"], leak)
+		}
 	}
 }
 

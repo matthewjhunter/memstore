@@ -365,6 +365,34 @@ func TestClient_Breakdown(t *testing.T) {
 // MCP server runs against the daemon in the deployed configuration, so a
 // sentinel that only survives in-process would leave every miss looking like a
 // store outage exactly where it matters (#165).
+// A refused delete keeps its sentinel across the hop, so a caller over the
+// client can tell "delete something else first" from an outage, as it can
+// in-process.
+func TestClient_DeleteSupersedingFactIsErrConflict(t *testing.T) {
+	c := newTestClient(t)
+	ctx := context.Background()
+
+	oldID, err := c.Insert(ctx, memstore.Fact{Content: "v1", Subject: "chain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newID, err := c.Insert(ctx, memstore.Fact{Content: "v2", Subject: "chain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Supersede(ctx, oldID, newID); err != nil {
+		t.Fatal(err)
+	}
+
+	err = c.Delete(ctx, newID)
+	if !errors.Is(err, memstore.ErrConflict) {
+		t.Fatalf("Delete of a superseding fact: err = %v, want ErrConflict", err)
+	}
+	if errors.Is(err, memstore.ErrNotFound) {
+		t.Errorf("a conflict reads as ErrNotFound: %v", err)
+	}
+}
+
 func TestClient_NotFoundSentinel(t *testing.T) {
 	c := newTestClient(t)
 	ctx := context.Background()

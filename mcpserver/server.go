@@ -1330,7 +1330,9 @@ func (ws *WriteServer) HandleDelete(ctx context.Context, _ *mcp.CallToolRequest,
 
 	err := ws.store.Delete(ctx, input.ID)
 	if err != nil {
-		if errors.Is(err, memstore.ErrNotFound) {
+		// A missing id and a fact that cannot be deleted yet (it superseded
+		// another) are both the caller's to fix, and both messages say how.
+		if errors.Is(err, memstore.ErrNotFound) || errors.Is(err, memstore.ErrConflict) {
 			return invalidWrite[DeleteResult](err.Error())
 		}
 		return textResult(fmt.Sprintf("Error: %v", err), true), DeleteResult{}, nil
@@ -2786,7 +2788,9 @@ Use this for end-of-session catch-up when multiple decisions, repos, or deferred
 		Name: "memory_delete",
 		Description: `Delete a specific memory by its ID. Use this to remove outdated or incorrect information.
 
-Prefer memory_supersede or memory_store with the 'supersedes' parameter instead -- these preserve the old fact in history. Only delete facts that are genuinely wrong or harmful, not just outdated.`,
+Prefer memory_supersede or memory_store with the 'supersedes' parameter instead -- these preserve the old fact in history. Only delete facts that are genuinely wrong or harmful, not just outdated.
+
+A fact that superseded an older one cannot be deleted while the older one exists: the delete is refused and the message names the fact to delete first. Delete a chain oldest first.`,
 	}, ws.HandleDelete)
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "memory_supersede",

@@ -876,10 +876,14 @@ func (e *HTTPError) Error() string {
 // against the daemon as it does in-process. The MCP server runs over this
 // client in the deployed configuration, and it routes a miss and a store
 // failure to different channels (#165); without this the daemon collapses that
-// distinction at the network boundary.
+// distinction at the network boundary. A 409 is memstore.ErrConflict on the
+// same reasoning: the request was refused for the caller to fix, not failed.
 func (e *HTTPError) Unwrap() error {
-	if e.Code == http.StatusNotFound {
+	switch e.Code {
+	case http.StatusNotFound:
 		return memstore.ErrNotFound
+	case http.StatusConflict:
+		return memstore.ErrConflict
 	}
 	return nil
 }

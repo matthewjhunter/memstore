@@ -82,6 +82,9 @@ func Run(t *testing.T, opts Options) {
 	t.Run("SupersedeAndHistory", func(t *testing.T) {
 		testSupersedeAndHistory(t, opts.NewStore(t))
 	})
+	t.Run("DeleteSupersedingFact", func(t *testing.T) {
+		testDeleteSupersedingFact(t, opts.NewStore(t))
+	})
 	t.Run("HistoryCycleTerminates", func(t *testing.T) {
 		if opts.SetSupersededBy == nil {
 			t.Skip("SetSupersededBy not provided; skipping cycle test")
@@ -475,6 +478,66 @@ func testExistsAndDedup(t *testing.T, s memstore.Store) {
 	}
 	if exists {
 		t.Error("Exists returned true for wrong content")
+	}
+}
+
+// testDeleteSupersedingFact pins what Delete does with a fact that has
+// predecessors: it refuses with ErrConflict, names the fact in the way, changes
+// nothing, and succeeds once the chain is deleted oldest first.
+func testDeleteSupersedingFact(t *testing.T, s memstore.Store) {
+	t.Helper()
+	ctx := context.Background()
+
+	insert := func(content string) int64 {
+		id, err := s.Insert(ctx, memstore.Fact{Content: content, Subject: "chain", Category: "test"})
+		if err != nil {
+			t.Fatalf("insert %s: %v", content, err)
+		}
+		return id
+	}
+	oldID, newID := insert("v1"), insert("v2")
+	if err := s.Supersede(ctx, oldID, newID); err != nil {
+		t.Fatalf("Supersede: %v", err)
+	}
+
+	err := s.Delete(ctx, newID)
+	if !errors.Is(err, memstore.ErrConflict) {
+		t.Fatalf("Delete of a superseding fact: err = %v, want ErrConflict", err)
+	}
+	if errors.Is(err, memstore.ErrNotFound) {
+		t.Errorf("Delete of a superseding fact reads as ErrNotFound: %v", err)
+	}
+	// The message is what a caller shows a person: it names the fact to delete
+	// first and nothing about how the store is built.
+	msg := err.Error()
+	if want := fmt.Sprintf("fact %d", oldID); !strings.Contains(msg, want) {
+		t.Errorf("error %q does not name the superseded %s", msg, want)
+	}
+	for _, leak := range []string{"fkey", "constraint", "SQLSTATE", "superseded_by", "memstore_facts"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("error %q leaks store detail %q", msg, leak)
+		}
+	}
+
+	// Refused means untouched: both facts are still there and still chained.
+	got, err := s.Get(ctx, newID)
+	if err != nil || got == nil {
+		t.Fatalf("superseding fact after refused delete: fact = %v, err = %v", got, err)
+	}
+	prev, err := s.Get(ctx, oldID)
+	if err != nil || prev == nil {
+		t.Fatalf("superseded fact after refused delete: fact = %v, err = %v", prev, err)
+	}
+	if prev.SupersededBy == nil || *prev.SupersededBy != newID {
+		t.Errorf("superseded fact no longer points at its successor: SupersededBy = %v", prev.SupersededBy)
+	}
+
+	// Oldest first works.
+	if err := s.Delete(ctx, oldID); err != nil {
+		t.Fatalf("Delete of the superseded fact: %v", err)
+	}
+	if err := s.Delete(ctx, newID); err != nil {
+		t.Fatalf("Delete of the successor once its predecessor is gone: %v", err)
 	}
 }
 
