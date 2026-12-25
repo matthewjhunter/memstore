@@ -1,55 +1,22 @@
 name: Auto-merge Dependabot PRs
 
+# Thin caller: the decision about what may merge lives in
+# infodancer/workflows. See that repo's README.
 on:
   workflow_run:
-    workflows: ["CI"]
+    workflows: ["CI", "Test"] # every workflow that runs on PRs
     types: [completed]
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   auto-merge:
-    if: >
-      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
-      github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Find PR and check all workflows
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          PR_NUMBER=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[0].number')
-          if [ -z "$PR_NUMBER" ] || [ "$PR_NUMBER" = "null" ]; then
-            echo "No PR found for commit, skipping"
-            exit 0
-          fi
-
-          sleep 10
-          CHECKS=$(gh api "repos/$REPO/commits/$SHA/check-runs" \
-            --jq '[.check_runs[] | select(.name != "auto-merge") | {name: .name, status: .status, conclusion: .conclusion}]')
-
-          PENDING=$(echo "$CHECKS" | jq '[.[] | select(.status != "completed")] | length')
-          FAILED=$(echo "$CHECKS" | jq '[.[] | select(.status == "completed" and .conclusion != "success" and .conclusion != "skipped")] | length')
-
-          if [ "$PENDING" != "0" ]; then
-            echo "Some checks still pending, will retry on next workflow completion"
-            exit 0
-          fi
-
-          if [ "$FAILED" != "0" ]; then
-            echo "Some checks failed, skipping merge"
-            exit 1
-          fi
-
-          echo "All checks passed, merging PR #$PR_NUMBER"
-          # Cannot call `gh pr review --approve` here: GITHUB_TOKEN is not
-          # permitted to approve PRs (GraphQL: addPullRequestReview), and
-          # the shell runs with `bash -e` so a failed approve aborts the
-          # merge. Branch protection on this repo does not require an
-          # approving review, so merge directly. If review enforcement is
-          # ever added, route approve through a PAT secret instead.
-          gh pr merge --squash "$PR_NUMBER" -R "$REPO"
+    permissions:
+      contents: write # merge
+      pull-requests: write # merge
+      checks: read
+      actions: write # start the image build
+    uses: infodancer/workflows/.github/workflows/dependabot-auto-merge.yml@v0
+    with:
+      # A merge made with GITHUB_TOKEN does not trigger the image build.
+      dispatch_after_merge: docker.yml
