@@ -13,6 +13,11 @@ permissions:
 
 jobs:
   build-push:
+    # One at a time per branch, or an older build could finish last and
+    # overwrite `latest`. A newer build replaces one still waiting.
+    concurrency:
+      group: image-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
